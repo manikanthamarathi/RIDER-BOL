@@ -1,0 +1,28 @@
+{
+  "language": "en",
+  "name": "English (India)",
+  "accept": ["accept", "take it", "confirm order", "take order", "yes take"],
+  "decline": ["decline", "reject", "skip", "pass", "drop it", "cancel order"],
+  "picked_up": ["picked up", "pickup done", "got food", "got order", "picked"],
+  "delivered": ["delivered", "drop done", "complete delivery", "handed over"],
+  "read_brief": ["brief", "read order", "order details", "tell me order", "order summary"],
+  "competition": ["competing", "competition", "other riders", "many riders", "should i wait"],
+  "pre_ride_plan": ["pre ride", "ride plan", "battery", "weather", "rain", "fuel left", "range"],
+  "earnings": ["earnings", "how much did i earn", "today pay", "end of day", "profit today"],
+  "call_customer": ["call customer", "phone customer", "ring customer", "dial customer"],
+  "chat_customer": ["message customer", "tell customer", "send message", "reply customer"],
+  "sos": ["sos", "emergency", "help me", "accident", "police", "ambulance"],
+  "confirm_yes": ["yes", "yeah", "confirm", "do it", "proceed", "ok", "okay", "sure"],
+  "confirm_no": ["no", "nope", "cancel", "stop", "don't", "abort"],
+  "undo": ["undo", "revert", "take back"],
+  "navigate": ["start navigation", "open maps", "navigate", "show directions", "route to pickup", "route to drop"],
+  "ai_support": ["ask support", "ai support", "ask rider bol", "support inquiry", "ask assistant"],
+  "leaving_home": ["i'm leaving", "im leaving", "leaving home", "start day", "start my day", "leaving now"],
+  "quick_replies": {
+    "at_gate": ["at the gate", "reached gate", "outside gate"],
+    "cant_find": ["can't find", "cannot find address", "lost address", "where is address"],
+    "two_mins": ["2 min", "two min", "reaching soon"],
+    "come_down": ["come down", "waiting downstairs"],
+    "traffic": ["stuck in traffic", "heavy traffic"]
+  }
+}

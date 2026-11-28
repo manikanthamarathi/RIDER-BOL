@@ -1,0 +1,19 @@
+{
+  "appId": "generic",
+  "displayName": "Generic Visible-Text Adapter",
+  "status": "active",
+  "verified": true,
+  "packageName": "*",
+  "notes": "Matches visible button text across any app explicitly ticked by the rider in Connector.",
+  "notificationPatterns": ["order", "delivery", "pickup", "earn", "trip", "ride"],
+  "screenClassNames": [],
+  "actions": {
+    "accept": { "labels": ["accept", "confirm order", "take order", "slide to accept"], "viewIds": [] },
+    "decline": { "labels": ["decline", "reject", "skip", "deny", "pass"], "viewIds": [] },
+    "picked_up": { "labels": ["picked up", "pickup complete", "order picked", "start delivery"], "viewIds": [] },
+    "delivered": { "labels": ["delivered", "complete delivery", "mark delivered", "drop complete"], "viewIds": [] },
+    "call_customer": { "labels": ["call customer", "call", "dial"], "viewIds": [] },
+    "chat_customer": { "labels": ["chat", "message customer", "message"], "viewIds": [] },
+    "send_chat": { "labels": ["send", "reply"], "viewIds": [] }
+  }
+}

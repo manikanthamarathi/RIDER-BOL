@@ -1,0 +1,28 @@
+{
+  "language": "hinglish",
+  "name": "Hinglish",
+  "accept": ["accept karo", "le lo bhai", "order le lo", "haan le lo"],
+  "decline": ["chhod do", "reject karo", "skip karo", "mat lo", "nahi chahiye"],
+  "picked_up": ["pickup ho gaya", "order le liya", "utha liya"],
+  "delivered": ["deliver kar diya", "de diya", "drop ho gaya"],
+  "read_brief": ["order batao", "detail sunao", "brief sunao"],
+  "competition": ["kitne rider", "competition kaisa", "wait karu kya"],
+  "pre_ride_plan": ["petrol kitna", "battery kitni", "barish hai kya", "mausam"],
+  "earnings": ["aaj ki kamai", "kitna kamaya", "hisab batao"],
+  "call_customer": ["customer ko call", "phone lagao"],
+  "chat_customer": ["customer ko bolo", "message bhejo"],
+  "sos": ["bachao", "madad karo", "emergency hai"],
+  "confirm_yes": ["haan", "hanji", "theek hai", "kar do", "bilkul"],
+  "confirm_no": ["nahi", "mat karo", "rehne do", "ruko"],
+  "undo": ["wapas lo", "undo karo", "cancel karo"],
+  "navigate": ["rasta dikhao", "map kholo", "navigation shuru", "maps open karo"],
+  "ai_support": ["support se pucho", "ai support", "rider bol se pucho"],
+  "leaving_home": ["ghar se nikal raha hu", "main nikal raha hu", "din shuru karo", "nikal gaya"],
+  "quick_replies": {
+    "at_gate": ["gate pe hu", "gate par hu", "gate pahunch gaya"],
+    "cant_find": ["address nahi mil raha", "pata nahi mil raha"],
+    "two_mins": ["do minute mein", "2 minute mein aa raha"],
+    "come_down": ["niche aao", "neeche aaiye"],
+    "traffic": ["traffic mein fasa hu", "jam laga hai"]
+  }
+}

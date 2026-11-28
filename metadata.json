@@ -1,0 +1,6 @@
+{
+  "name": "Rider Bol",
+  "description": "Hands-free multilingual voice assistant for Indian delivery riders with order briefs, live Inspector, AI order Q&A, customer translation, pre-ride planning, and earnings tracking.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

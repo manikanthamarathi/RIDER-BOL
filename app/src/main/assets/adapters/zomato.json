@@ -1,0 +1,19 @@
+{
+  "appId": "zomato",
+  "displayName": "Zomato Delivery",
+  "status": "needs_inspector_log",
+  "verified": false,
+  "packageName": "",
+  "notes": "Needs Inspector log from a real onboarded Zomato rider account before package name, view IDs, and screen patterns can be populated.",
+  "notificationPatterns": [],
+  "screenClassNames": [],
+  "actions": {
+    "accept": { "labels": [], "viewIds": [] },
+    "decline": { "labels": [], "viewIds": [] },
+    "picked_up": { "labels": [], "viewIds": [] },
+    "delivered": { "labels": [], "viewIds": [] },
+    "call_customer": { "labels": [], "viewIds": [] },
+    "chat_customer": { "labels": [], "viewIds": [] },
+    "send_chat": { "labels": [], "viewIds": [] }
+  }
+}

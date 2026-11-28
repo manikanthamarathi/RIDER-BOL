@@ -1,0 +1,19 @@
+{
+  "appId": "test",
+  "displayName": "Rider Bol Test Adapter",
+  "status": "test_mode",
+  "verified": true,
+  "packageName": "riderbol.test.adapter",
+  "notes": "Powers the clearly labelled Test Order flow so riders can try voice briefs, competition logic, and Gemini Q&A with no live delivery account.",
+  "notificationPatterns": ["sample", "test"],
+  "screenClassNames": [],
+  "actions": {
+    "accept": { "labels": ["accept"], "viewIds": [] },
+    "decline": { "labels": ["decline"], "viewIds": [] },
+    "picked_up": { "labels": ["picked up"], "viewIds": [] },
+    "delivered": { "labels": ["delivered"], "viewIds": [] },
+    "call_customer": { "labels": ["call"], "viewIds": [] },
+    "chat_customer": { "labels": ["chat"], "viewIds": [] },
+    "send_chat": { "labels": ["send"], "viewIds": [] }
+  }
+}

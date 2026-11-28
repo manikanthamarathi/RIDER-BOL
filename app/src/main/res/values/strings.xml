@@ -1,0 +1,55 @@
+<resources>
+    <string name="app_name">Rider Bol</string>
+    <string name="notification_listener_label">Rider Bol Order Reader</string>
+    <string name="accessibility_service_label">Rider Bol Hands-Free Connector</string>
+    <string name="accessibility_service_description">Reads incoming delivery order cards and presses Accept, Decline, Picked Up, Delivered, Call, or Chat buttons in your selected rider apps when you speak hands-free. Records only selected apps when Inspector mode is active; everything stays on your phone.</string>
+
+    <!-- Navigation -->
+    <string name="nav_ride">Ride</string>
+    <string name="nav_plan">Plan &amp; Pay</string>
+    <string name="nav_connector">Connector</string>
+    <string name="nav_profile">Profile</string>
+
+    <!-- Intro & Auth -->
+    <string name="intro_tagline">Hands-free voice co-pilot for Indian delivery riders</string>
+    <string name="intro_get_started">Get Started</string>
+    <string name="intro_skip">Skip</string>
+    <string name="auth_title">Rider Sign In</string>
+    <string name="auth_subtitle">Local quick access — enter your name, phone, and any 6-digit OTP to start riding.</string>
+    <string name="auth_name_label">Rider Name (required)</string>
+    <string name="auth_phone_label">Mobile Number</string>
+    <string name="auth_otp_label">6-Digit OTP (placeholder: any 6 digits)</string>
+    <string name="auth_continue">Start Riding</string>
+
+    <!-- Ride Cockpit -->
+    <string name="ride_tap_to_speak">Tap or speak hands-free</string>
+    <string name="ride_listening">Listening…</string>
+    <string name="ride_speaking">Speaking…</string>
+    <string name="ride_thinking">Asking Gemini…</string>
+    <string name="ride_sos">SOS</string>
+    <string name="ride_test_order">Load Sample Order</string>
+    <string name="action_accept">Accept</string>
+    <string name="action_decline">Decline</string>
+    <string name="action_picked_up">Picked Up</string>
+    <string name="action_delivered">Delivered</string>
+    <string name="action_call_customer">Call via App</string>
+    <string name="action_chat_customer">Translate Chat</string>
+
+    <!-- Connector -->
+    <string name="connector_title">Connector &amp; Inspector</string>
+    <string name="connector_privacy_note">Everything stays on your phone until you tap Share Log. Phone numbers and OTPs are automatically masked before sharing.</string>
+    <string name="connector_notification_access">Notification Access</string>
+    <string name="connector_accessibility_access">Accessibility Service</string>
+    <string name="connector_share_log">Share Log</string>
+    <string name="connector_clear_log">Clear</string>
+    <string name="connector_add_app">Add App</string>
+
+    <!-- Plan & Earnings -->
+    <string name="plan_title">Pre-Ride Plan &amp; Earnings</string>
+    <string name="plan_speak_summary">Speak EOD Summary</string>
+
+    <!-- Profile -->
+    <string name="profile_title">Rider Profile &amp; Vehicle</string>
+    <string name="profile_save">Save Profile</string>
+    <string name="profile_detect_city">Auto-Detect City</string>
+</resources>
