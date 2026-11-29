@@ -4,9 +4,14 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -29,17 +34,17 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Cable
+import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CurrencyRupee
-import androidx.compose.material.icons.filled.HeadsetMic
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material.icons.outlined.Cable
+import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.CurrencyRupee
-import androidx.compose.material.icons.outlined.HeadsetMic
+import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Map
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material3.AlertDialog
@@ -59,19 +64,29 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.briefing.LeavingHomeBriefingSnapshot
+import com.example.cloud.CloudShiftReport
+import com.example.cloud.RiderAuthManager
 import com.example.connector.RiderAppAction
 import com.example.copilot.ClassifiedCustomerMessage
 import com.example.copilot.RiderSituationPlan
@@ -84,10 +99,21 @@ import com.example.data.InspectorLogEntity
 import com.example.data.OrderRecordEntity
 import com.example.data.OrderStatus
 import com.example.data.RiderProfileEntity
+import com.example.earnings.RiderSupportTicket
+import com.example.orderbrief.AvailableDeliveriesBriefing
+import com.example.orderbrief.MilestonePermissionPrompt
+import com.example.orderbrief.OrderRankingStrategy
+import com.example.orderbrief.RankedOrderOffer
+import com.example.orderbrief.RideLifecycleSnapshot
+import com.example.orderbrief.ShiftLedgerReport
+import com.example.routing.AlternateRouteOption
 import com.example.routing.GeoPointData
 import com.example.routing.RouteSummary
 import com.example.telemetry.BatteryTelemetry
 import com.example.telemetry.WeatherSnapshot
+import com.example.core.RiderAppsCatalog
+import com.example.data.RiderRepository
+import com.example.ui.components.RiderAtmosphericBackdrop
 import com.example.ui.components.WisprVoiceCopilotOverlay
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.ConnectorScreen
@@ -99,7 +125,14 @@ import com.example.ui.screens.RouteBriefingMapScreen
 import com.example.ui.theme.RiderBolTheme
 import com.example.voice.AiResponseState
 import com.example.voice.ContinuousVoiceMode
+import com.example.voice.CopilotChatTurn
+import com.example.voice.RiderAiModelMode
+import com.example.voice.ShiftCoachUiState
 import com.example.voice.VoiceState
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.auth
 
 enum class RiderTab(
     val label: String,
@@ -107,10 +140,10 @@ enum class RiderTab(
     val unselectedIcon: ImageVector,
     val testTag: String
 ) {
-    RIDE("Ride", Icons.Filled.HeadsetMic, Icons.Outlined.HeadsetMic, "tab_ride"),
+    RIDE("Home", Icons.Filled.Home, Icons.Outlined.Home, "tab_ride"),
     ROUTE("Route", Icons.Filled.Map, Icons.Outlined.Map, "tab_route"),
-    PLAN("Plan & Pay", Icons.Filled.CurrencyRupee, Icons.Outlined.CurrencyRupee, "tab_plan"),
-    CONNECTOR("Connector", Icons.Filled.Cable, Icons.Outlined.Cable, "tab_connector"),
+    PLAN("Earnings", Icons.Filled.CurrencyRupee, Icons.Outlined.CurrencyRupee, "tab_plan"),
+    CONNECTOR("Apps", Icons.Filled.Apps, Icons.Outlined.Apps, "tab_connector"),
     PROFILE("Profile", Icons.Filled.Person, Icons.Outlined.Person, "tab_profile")
 }
 
@@ -143,6 +176,8 @@ fun RiderBolApp(
     val pendingConfirmation by viewModel.pendingConfirmation.collectAsStateWithLifecycle()
     val autoAcceptUndo by viewModel.autoAcceptUndo.collectAsStateWithLifecycle()
     val aiState by viewModel.aiState.collectAsStateWithLifecycle()
+    val shiftCoachState by viewModel.shiftCoachState.collectAsStateWithLifecycle()
+    val copilotHistory by viewModel.copilotHistory.collectAsStateWithLifecycle()
     val eodAiState by viewModel.eodAiState.collectAsStateWithLifecycle()
     val translationState by viewModel.translationState.collectAsStateWithLifecycle()
     val connectorPermissions by viewModel.connectorPermissions.collectAsStateWithLifecycle()
@@ -159,12 +194,44 @@ fun RiderBolApp(
     val isRouteLoading by viewModel.isRouteLoading.collectAsStateWithLifecycle()
     val lastLeavingHomeBriefing by viewModel.lastLeavingHomeBriefing.collectAsStateWithLifecycle()
     val wisprOverlayState by viewModel.wisprOverlayState.collectAsStateWithLifecycle()
+    val customerLanguage by viewModel.customerLanguage.collectAsStateWithLifecycle()
+    val isCustomerVoiceListening by viewModel.isCustomerVoiceListening.collectAsStateWithLifecycle()
+    val isRiderReplyVoiceListening by viewModel.isRiderReplyVoiceListening.collectAsStateWithLifecycle()
+    val activeDeliveryAppLabel by viewModel.activeDeliveryAppLabel.collectAsStateWithLifecycle()
+    val activeDeliveryAppPackage by viewModel.activeDeliveryAppPackage.collectAsStateWithLifecycle()
+    val rideLifecycle by viewModel.rideLifecycle.collectAsStateWithLifecycle()
+    val rankedOffers by viewModel.rankedOffers.collectAsStateWithLifecycle()
+    val rankingStrategy by viewModel.rankingStrategy.collectAsStateWithLifecycle()
+    val shiftLedger by viewModel.shiftLedger.collectAsStateWithLifecycle()
+    val supportTickets by viewModel.supportTickets.collectAsStateWithLifecycle()
+    val activeMilestonePrompt by viewModel.activeMilestonePrompt.collectAsStateWithLifecycle()
+    val availableDeliveriesBriefing by viewModel.availableDeliveriesBriefing.collectAsStateWithLifecycle()
+    val alternateRoutes by viewModel.alternateRoutes.collectAsStateWithLifecycle()
+    val isAlternateRoutesLoading by viewModel.isAlternateRoutesLoading.collectAsStateWithLifecycle()
+    val aiModelMode by viewModel.aiModelMode.collectAsStateWithLifecycle()
+    val isRecordingAudioNote by viewModel.isRecordingAudioNote.collectAsStateWithLifecycle()
+    val audioTranscriptState by viewModel.audioTranscriptState.collectAsStateWithLifecycle()
+    val savedCloudShiftReports by viewModel.savedCloudShiftReports.collectAsStateWithLifecycle()
+    val isSavingShiftToCloud by viewModel.isSavingShiftToCloud.collectAsStateWithLifecycle()
+    val lastCloudShiftSaveMessage by viewModel.lastCloudShiftSaveMessage.collectAsStateWithLifecycle()
+
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+
+    var firebaseUser by remember { mutableStateOf<FirebaseUser?>(Firebase.auth.currentUser) }
+    DisposableEffect(Unit) {
+        val listener = FirebaseAuth.AuthStateListener { auth ->
+            firebaseUser = auth.currentUser
+        }
+        Firebase.auth.addAuthStateListener(listener)
+        onDispose { Firebase.auth.removeAuthStateListener(listener) }
+    }
 
     var currentTab by rememberSaveable { mutableStateOf(RiderTab.RIDE) }
 
     val stage = when {
         !profile.hasCompletedIntro -> AppStage.INTRO
-        !profile.isAuthenticated -> AppStage.AUTH
+        firebaseUser == null -> AppStage.AUTH
         else -> AppStage.COCKPIT
     }
 
@@ -173,6 +240,10 @@ fun RiderBolApp(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background
         ) {
+            RiderAtmosphericBackdrop(
+                accentGlow = MaterialTheme.colorScheme.primary,
+                secondaryGlow = MaterialTheme.colorScheme.secondaryContainer
+            ) {
             AnimatedContent(
                 targetState = stage,
                 transitionSpec = {
@@ -217,11 +288,17 @@ fun RiderBolApp(
                     }
 
                     AppStage.COCKPIT -> {
-                        if (currentTab != RiderTab.RIDE) {
-                            BackHandler { currentTab = RiderTab.RIDE }
-                        }
+                        val authedUser = firebaseUser
+                        if (authedUser != null) {
+                            key(authedUser.uid) {
+                                LaunchedEffect(authedUser.uid) {
+                                    viewModel.onFirebaseUserAuthenticated(authedUser.uid, authedUser.displayName)
+                                }
+                                if (currentTab != RiderTab.RIDE) {
+                                    BackHandler { currentTab = RiderTab.RIDE }
+                                }
 
-                        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                             val isWideScreen = maxWidth >= 600.dp
 
                             if (isWideScreen) {
@@ -237,13 +314,25 @@ fun RiderBolApp(
                                         Spacer(Modifier.height(12.dp))
                                         RiderTab.entries.forEach { tab ->
                                             val selected = currentTab == tab
+                                            val iconScale by animateFloatAsState(
+                                                targetValue = if (selected) 1.14f else 1f,
+                                                animationSpec = spring(
+                                                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                                                    stiffness = Spring.StiffnessMedium
+                                                ),
+                                                label = "rail_icon_scale"
+                                            )
                                             NavigationRailItem(
                                                 selected = selected,
                                                 onClick = { currentTab = tab },
                                                 icon = {
                                                     Icon(
                                                         imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                                        contentDescription = tab.label
+                                                        contentDescription = tab.label,
+                                                        modifier = Modifier.graphicsLayer {
+                                                            scaleX = iconScale
+                                                            scaleY = iconScale
+                                                        }
                                                     )
                                                 },
                                                 label = { Text(tab.label) },
@@ -286,11 +375,18 @@ fun RiderBolApp(
                                                 missingTtsLanguage = missingTtsLanguage,
                                                 offlineSpeechPackHint = offlineSpeechPackHint,
                                                 isVoiceForegroundActive = isVoiceForegroundActive,
+                                                activeDeliveryAppLabel = activeDeliveryAppLabel,
+                                                activeDeliveryAppPackage = activeDeliveryAppPackage,
                                                 pendingConfirmation = pendingConfirmation,
                                                 autoAcceptUndo = autoAcceptUndo,
                                                 aiState = aiState,
+                                                shiftCoachState = shiftCoachState,
+                                                copilotHistory = copilotHistory,
                                                 eodAiState = eodAiState,
                                                 translationState = translationState,
+                                                customerLanguage = customerLanguage,
+                                                isCustomerVoiceListening = isCustomerVoiceListening,
+                                                isRiderReplyVoiceListening = isRiderReplyVoiceListening,
                                                 connectorPermissions = connectorPermissions,
                                                 isInspectorRecording = isInspectorRecording,
                                                 lastAccessibilitySummary = lastAccessibilitySummary,
@@ -302,6 +398,29 @@ fun RiderBolApp(
                                                 routeSummary = routeSummary,
                                                 isRouteLoading = isRouteLoading,
                                                 lastLeavingHomeBriefing = lastLeavingHomeBriefing,
+                                                rideLifecycle = rideLifecycle,
+                                                rankedOffers = rankedOffers,
+                                                rankingStrategy = rankingStrategy,
+                                                shiftLedger = shiftLedger,
+                                                supportTickets = supportTickets,
+                                                activeMilestonePrompt = activeMilestonePrompt,
+                                                availableDeliveriesBriefing = availableDeliveriesBriefing,
+                                                alternateRoutes = alternateRoutes,
+                                                isAlternateRoutesLoading = isAlternateRoutesLoading,
+                                                aiModelMode = aiModelMode,
+                                                isRecordingAudioNote = isRecordingAudioNote,
+                                                audioTranscriptState = audioTranscriptState,
+                                                savedCloudShiftReports = savedCloudShiftReports,
+                                                isSavingShiftToCloud = isSavingShiftToCloud,
+                                                lastCloudShiftSaveMessage = lastCloudShiftSaveMessage,
+                                                onGoogleSignOut = {
+                                                    RiderAuthManager.signOut(
+                                                        credentialManager = credentialManager,
+                                                        scope = scope,
+                                                        onBeforeAuthSignOut = { viewModel.onBeforeFirebaseSignOut() },
+                                                        onSignOutComplete = { viewModel.signOutLocal() }
+                                                    )
+                                                },
                                                 onSelectTab = { currentTab = it }
                                             )
                                         }
@@ -309,6 +428,7 @@ fun RiderBolApp(
                                 }
                             } else {
                                 Scaffold(
+                                    containerColor = Color.Transparent,
                                     contentWindowInsets = WindowInsets.safeDrawing,
                                     bottomBar = {
                                         NavigationBar(
@@ -318,13 +438,25 @@ fun RiderBolApp(
                                         ) {
                                             RiderTab.entries.forEach { tab ->
                                                 val selected = currentTab == tab
+                                                val iconScale by animateFloatAsState(
+                                                    targetValue = if (selected) 1.15f else 1f,
+                                                    animationSpec = spring(
+                                                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                                                        stiffness = Spring.StiffnessMedium
+                                                    ),
+                                                    label = "bar_icon_scale"
+                                                )
                                                 NavigationBarItem(
                                                     selected = selected,
                                                     onClick = { currentTab = tab },
                                                     icon = {
                                                         Icon(
                                                             imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                                            contentDescription = tab.label
+                                                            contentDescription = tab.label,
+                                                            modifier = Modifier.graphicsLayer {
+                                                                scaleX = iconScale
+                                                                scaleY = iconScale
+                                                            }
                                                         )
                                                     },
                                                     label = { Text(tab.label, style = MaterialTheme.typography.labelMedium) },
@@ -367,11 +499,18 @@ fun RiderBolApp(
                                             missingTtsLanguage = missingTtsLanguage,
                                             offlineSpeechPackHint = offlineSpeechPackHint,
                                             isVoiceForegroundActive = isVoiceForegroundActive,
+                                            activeDeliveryAppLabel = activeDeliveryAppLabel,
+                                            activeDeliveryAppPackage = activeDeliveryAppPackage,
                                             pendingConfirmation = pendingConfirmation,
                                             autoAcceptUndo = autoAcceptUndo,
                                             aiState = aiState,
+                                            shiftCoachState = shiftCoachState,
+                                            copilotHistory = copilotHistory,
                                             eodAiState = eodAiState,
                                             translationState = translationState,
+                                            customerLanguage = customerLanguage,
+                                            isCustomerVoiceListening = isCustomerVoiceListening,
+                                            isRiderReplyVoiceListening = isRiderReplyVoiceListening,
                                             connectorPermissions = connectorPermissions,
                                             isInspectorRecording = isInspectorRecording,
                                             lastAccessibilitySummary = lastAccessibilitySummary,
@@ -383,9 +522,34 @@ fun RiderBolApp(
                                             routeSummary = routeSummary,
                                             isRouteLoading = isRouteLoading,
                                             lastLeavingHomeBriefing = lastLeavingHomeBriefing,
+                                            rideLifecycle = rideLifecycle,
+                                            rankedOffers = rankedOffers,
+                                            rankingStrategy = rankingStrategy,
+                                            shiftLedger = shiftLedger,
+                                            supportTickets = supportTickets,
+                                            activeMilestonePrompt = activeMilestonePrompt,
+                                            availableDeliveriesBriefing = availableDeliveriesBriefing,
+                                            alternateRoutes = alternateRoutes,
+                                            isAlternateRoutesLoading = isAlternateRoutesLoading,
+                                            aiModelMode = aiModelMode,
+                                            isRecordingAudioNote = isRecordingAudioNote,
+                                            audioTranscriptState = audioTranscriptState,
+                                            savedCloudShiftReports = savedCloudShiftReports,
+                                            isSavingShiftToCloud = isSavingShiftToCloud,
+                                            lastCloudShiftSaveMessage = lastCloudShiftSaveMessage,
+                                            onGoogleSignOut = {
+                                                RiderAuthManager.signOut(
+                                                    credentialManager = credentialManager,
+                                                    scope = scope,
+                                                    onBeforeAuthSignOut = { viewModel.onBeforeFirebaseSignOut() },
+                                                    onSignOutComplete = { viewModel.signOutLocal() }
+                                                )
+                                            },
                                             onSelectTab = { currentTab = it }
                                         )
                                     }
+                                }
+                            }
                                 }
                             }
                         }
@@ -466,10 +630,22 @@ fun RiderBolApp(
             // Full-Screen Wispr Flow Liquid Orb Voice Co-Pilot & Hands-Free Setup Overlay
             AnimatedVisibility(
                 visible = wisprOverlayState.visible,
-                enter = fadeIn(tween(220)),
-                exit = fadeOut(tween(180))
+                enter = fadeIn(tween(220)) + scaleIn(initialScale = 0.96f, animationSpec = tween(220)),
+                exit = fadeOut(tween(180)) + scaleOut(targetScale = 0.97f, animationSpec = tween(180))
             ) {
                 BackHandler { viewModel.closeWisprOverlay() }
+                val isOverlayAiProcessing = aiState is AiResponseState.Loading ||
+                    aiState is AiResponseState.Streaming ||
+                    eodAiState is AiResponseState.Loading ||
+                    translationState.isTranslating
+                val fallbackSelectedApp = remember(profile.selectedPackagesCsv, profile.customAppsSerialized) {
+                    val selectedPkgs = RiderRepository.parseSelectedPackages(profile.selectedPackagesCsv)
+                    val customApps = RiderRepository.parseCustomApps(profile.customAppsSerialized)
+                    (customApps + RiderAppsCatalog.builtInApps)
+                        .firstOrNull { it.packageName.isNotBlank() && it.packageName in selectedPkgs }
+                }
+                val overlayAppLabel = activeDeliveryAppLabel?.takeIf { it.isNotBlank() } ?: fallbackSelectedApp?.name
+                val overlayAppPackage = activeDeliveryAppPackage?.takeIf { it.isNotBlank() } ?: fallbackSelectedApp?.packageName
                 WisprVoiceCopilotOverlay(
                     state = wisprOverlayState,
                     assistantName = profile.assistantName,
@@ -477,11 +653,17 @@ fun RiderBolApp(
                     voiceState = voiceState,
                     rmsDb = voiceRmsDb,
                     partialTranscript = partialTranscript,
+                    isAiProcessing = isOverlayAiProcessing,
+                    activeDeliveryAppLabel = overlayAppLabel,
+                    activeDeliveryAppPackage = overlayAppPackage,
+                    copilotHistory = copilotHistory,
+                    onQuickPrompt = { viewModel.askGeminiOrderQuestion(it) },
                     onTapOrb = { viewModel.handleWisprOrbTap() },
                     onStopSpeaking = { viewModel.stopSpeaking() },
                     onSkipStep = { viewModel.skipVoiceSetupStep() },
                     onClose = { viewModel.closeWisprOverlay() }
                 )
+            }
             }
         }
     }
@@ -511,11 +693,18 @@ private fun AnimatedTabHost(
     missingTtsLanguage: RiderLanguage?,
     offlineSpeechPackHint: String?,
     isVoiceForegroundActive: Boolean,
+    activeDeliveryAppLabel: String?,
+    activeDeliveryAppPackage: String?,
     pendingConfirmation: PendingVoiceConfirmation?,
     autoAcceptUndo: AutoAcceptUndoWindow?,
     aiState: AiResponseState,
+    shiftCoachState: ShiftCoachUiState,
+    copilotHistory: List<CopilotChatTurn>,
     eodAiState: AiResponseState,
     translationState: TranslationExchangeState,
+    customerLanguage: RiderLanguage,
+    isCustomerVoiceListening: Boolean,
+    isRiderReplyVoiceListening: Boolean,
     connectorPermissions: ConnectorPermissionState,
     isInspectorRecording: Boolean,
     lastAccessibilitySummary: String,
@@ -527,6 +716,22 @@ private fun AnimatedTabHost(
     routeSummary: RouteSummary?,
     isRouteLoading: Boolean,
     lastLeavingHomeBriefing: LeavingHomeBriefingSnapshot?,
+    rideLifecycle: RideLifecycleSnapshot,
+    rankedOffers: List<RankedOrderOffer>,
+    rankingStrategy: OrderRankingStrategy,
+    shiftLedger: ShiftLedgerReport,
+    supportTickets: List<RiderSupportTicket>,
+    activeMilestonePrompt: MilestonePermissionPrompt?,
+    availableDeliveriesBriefing: AvailableDeliveriesBriefing?,
+    alternateRoutes: List<AlternateRouteOption>,
+    isAlternateRoutesLoading: Boolean,
+    aiModelMode: RiderAiModelMode,
+    isRecordingAudioNote: Boolean,
+    audioTranscriptState: AiResponseState,
+    savedCloudShiftReports: List<CloudShiftReport>,
+    isSavingShiftToCloud: Boolean,
+    lastCloudShiftSaveMessage: String?,
+    onGoogleSignOut: () -> Unit,
     onSelectTab: (RiderTab) -> Unit
 ) {
     val context = LocalContext.current
@@ -544,6 +749,7 @@ private fun AnimatedTabHost(
         when (tab) {
             RiderTab.RIDE -> RideCockpitScreen(
                 profile = profile,
+                todayEarnings = todayEarnings,
                 activeOrder = activeOrder,
                 competitionAssessment = competitionAssessment,
                 situationPlan = situationPlan,
@@ -558,19 +764,30 @@ private fun AnimatedTabHost(
                 lastVoiceCommand = lastVoiceCommand,
                 voicePhraseBank = viewModel.getVoicePhraseBank(RiderLanguage.fromCode(profile.languageCode)),
                 isVoiceForegroundActive = isVoiceForegroundActive,
+                activeDeliveryAppLabel = activeDeliveryAppLabel,
+                activeDeliveryAppPackage = activeDeliveryAppPackage,
                 pendingConfirmation = pendingConfirmation,
                 autoAcceptUndo = autoAcceptUndo,
                 aiState = aiState,
+                shiftCoachState = shiftCoachState,
+                copilotHistory = copilotHistory,
                 translationState = translationState,
+                customerLanguage = customerLanguage,
+                isCustomerVoiceListening = isCustomerVoiceListening,
+                isRiderReplyVoiceListening = isRiderReplyVoiceListening,
                 connectorState = connectorPermissions,
                 banner = statusBanner,
+                onEnsureAutoMicStarted = { viewModel.ensureAutoHandsFreeMicStarted() },
+                onAnalyzeToday = { viewModel.analyzeTodayForRider() },
+                onRefreshAiShiftCoach = { viewModel.refreshAiShiftCoach(speakAloud = false) },
+                onSpeakAiShiftCoach = { viewModel.speakAiShiftCoach() },
+                onClearCopilotHistory = { viewModel.clearCopilotHistory() },
                 onToggleListening = { viewModel.toggleVoiceListening(VoiceControlMode.GENERAL) },
                 onStartAiSupportVoice = { viewModel.toggleVoiceListening(VoiceControlMode.AI_SUPPORT) },
                 onStartNavigation = { viewModel.startNavigationForActiveOrder() },
                 onStopSpeaking = { viewModel.stopSpeaking() },
                 onToggleForegroundService = { viewModel.setVoiceForegroundEnabled(it) },
                 onUpdateAssistantWake = { name, enabled -> viewModel.updateAssistantWakeSettings(name, enabled) },
-                onLoadSampleOrder = { viewModel.loadSampleTestOrder() },
                 onRequestConfirmedOrderAction = { action, status ->
                     viewModel.requestOrderActionConfirmation(action, status)
                 },
@@ -585,13 +802,41 @@ private fun AnimatedTabHost(
                 onAskQuestion = { viewModel.askGeminiOrderQuestion(it) },
                 onQuickReply = { viewModel.prepareQuickReplyWithConfirmation(it) },
                 onCallCustomer = { viewModel.triggerCustomerCallViaApp() },
+                onSelectCustomerLanguage = { viewModel.setCustomerLanguage(it) },
+                onListenCustomerVoice = { viewModel.listenToCustomerAndTranslateToRider() },
+                onListenRiderReplyVoice = { viewModel.listenToRiderAndTranslateToCustomer() },
                 onTranslateToCustomer = { viewModel.translateRiderMessageToCustomer(it) },
                 onTranslateFromCustomer = { viewModel.translateCustomerReplyAloud(it) },
                 onSendSuggestedChatReply = { viewModel.sendSuggestedCustomerReply() },
                 onOpenConnectorTab = { onSelectTab(RiderTab.CONNECTOR) },
+                onLaunchConnectedApp = { pkg, label -> viewModel.launchConnectedAppWithHud(pkg, label) },
                 onOpenWisprOverlay = { viewModel.openWisprLiveCopilot() },
                 onTriggerSos = { viewModel.triggerSosFlow() },
-                onDismissBanner = { viewModel.dismissBanner() }
+                onDismissBanner = { viewModel.dismissBanner() },
+                rideLifecycle = rideLifecycle,
+                rankedOffers = rankedOffers,
+                selectedRankingStrategy = rankingStrategy,
+                onPrimaryRideStageAction = {
+                    viewModel.performPrimaryRideStageAction(onOpenConnectorTab = { onSelectTab(RiderTab.CONNECTOR) })
+                },
+                onSpeakRideProfitBrief = { viewModel.speakRideProfitBrief() },
+                onMessageStore = { viewModel.sendStoreQuickMessage() },
+                onMessageCustomer = { viewModel.sendCustomerQuickMessage() },
+                onSelectRankingStrategy = { viewModel.setOrderRankingStrategy(it) },
+                onNavigateOrder = { viewModel.navigateToOrder(it) },
+                onSelectOrderBrief = { viewModel.speakRideProfitBrief(it) },
+                activeMilestonePrompt = activeMilestonePrompt,
+                availableDeliveriesBriefing = availableDeliveriesBriefing,
+                isRecordingAudioNote = isRecordingAudioNote,
+                audioTranscriptState = audioTranscriptState,
+                aiModelMode = aiModelMode,
+                onSelectAiModelMode = { viewModel.setAiModelMode(it) },
+                onTriggerMilestone = { viewModel.triggerDeliveryMilestone(it) },
+                onApproveMilestoneMessage = { viewModel.approveActiveMilestoneMessage(it) },
+                onDismissMilestonePrompt = { viewModel.dismissMilestonePrompt() },
+                onTransferCustomerCall = { viewModel.handleCustomerCallTransfer() },
+                onTellAvailableDeliveries = { viewModel.speakAvailableDeliveriesBriefing() },
+                onToggleAudioRecordForMessage = { viewModel.toggleAudioNoteRecording() }
             )
 
             RiderTab.ROUTE -> RouteBriefingMapScreen(
@@ -611,7 +856,11 @@ private fun AnimatedTabHost(
                     viewModel.setHomeGeofenceEnabled(enabled, consented)
                 },
                 onLoadSampleOrder = { viewModel.loadSampleTestOrder() },
-                onLaunchTurnByTurn = { viewModel.startNavigationForActiveOrder() }
+                onLaunchTurnByTurn = { viewModel.startNavigationForActiveOrder() },
+                alternateRoutes = alternateRoutes,
+                isAlternateRoutesLoading = isAlternateRoutesLoading,
+                onRequestAlternateRoutes = { viewModel.suggestAlternateRoutes(speakAloud = true) },
+                onSelectAlternateRoute = { viewModel.selectAlternateRouteAndNavigate(it) }
             )
 
             RiderTab.PLAN -> PlanEarningsScreen(
@@ -622,6 +871,9 @@ private fun AnimatedTabHost(
                 earnings = todayEarnings,
                 recentOrders = allOrders,
                 eodAiState = eodAiState,
+                shiftCoachState = shiftCoachState,
+                onRefreshAiShiftCoach = { viewModel.refreshAiShiftCoach(speakAloud = false) },
+                onSpeakAiShiftCoach = { viewModel.speakAiShiftCoach() },
                 onRefreshTelemetry = { viewModel.refreshPreRideTelemetry() },
                 onUpdateFuelPercent = { viewModel.updateFuelPercent(it) },
                 onUpdateOdometer = { viewModel.updateOdometerKm(it) },
@@ -629,7 +881,22 @@ private fun AnimatedTabHost(
                 onSpeakVehicleHealth = { viewModel.speakVehicleHealth() },
                 onSpeakPreRidePlan = { viewModel.speakPreRideStatus() },
                 onSpeakEodSummary = { viewModel.requestEndOfDaySummary(speakAloud = true) },
-                onTriggerSos = { viewModel.triggerSosFlow() }
+                onTriggerSos = { viewModel.triggerSosFlow() },
+                shiftLedger = shiftLedger,
+                supportTickets = supportTickets,
+                onSpeakShiftLedger = { viewModel.speakShiftLedgerReport() },
+                onLogLossOrWrongFill = { platform, reason, amount, isWrongFill ->
+                    viewModel.logWrongFillOrLoss(platform, reason, amount, isWrongFill)
+                },
+                onCreateSupportTicket = { platform, category, lossAmount, note ->
+                    viewModel.createSupportTicket(platform, category, lossAmount, note)
+                },
+                onToggleSupportTicket = { viewModel.toggleSupportTicketStatus(it) },
+                onShareSupportTicket = { viewModel.shareSupportTicket(context, it) },
+                savedCloudShiftReports = savedCloudShiftReports,
+                isSavingShiftToCloud = isSavingShiftToCloud,
+                lastCloudShiftSaveMessage = lastCloudShiftSaveMessage,
+                onCloseShiftAndSaveToCloud = { viewModel.closeShiftAndSaveToCloud() }
             )
 
             RiderTab.CONNECTOR -> ConnectorScreen(
@@ -645,9 +912,11 @@ private fun AnimatedTabHost(
                 onToggleRecording = { viewModel.toggleInspectorRecording(it) },
                 onToggleAppPackage = { viewModel.toggleMonitoredApp(it) },
                 onAddCustomApp = { name, pkg, cat -> viewModel.addCustomApp(name, pkg, cat) },
+                onLaunchConnectedApp = { pkg, label -> viewModel.launchConnectedAppWithHud(pkg, label) },
                 onClearLogs = { viewModel.clearInspectorLogs() },
                 onShareLogs = { viewModel.shareSanitizedInspectorLogs(context) },
-                onExportRulesDraft = { viewModel.exportAdapterRulesDraft(context) }
+                onExportRulesDraft = { viewModel.exportAdapterRulesDraft(context) },
+                onSimulateOrderForRulesTest = { viewModel.loadSampleTestOrder() }
             )
 
             RiderTab.PROFILE -> ProfileScreen(
@@ -660,7 +929,7 @@ private fun AnimatedTabHost(
                 onInstallTtsVoice = { viewModel.openInstallTtsVoices(context) },
                 onToggleTheme = { viewModel.toggleDarkTheme() },
                 onReplayIntro = { viewModel.replayIntro() },
-                onSignOut = { viewModel.signOutLocal() }
+                onSignOut = onGoogleSignOut
             )
         }
     }

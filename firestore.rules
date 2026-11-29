@@ -1,0 +1,202 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny all access by default.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL HARDENED PRIMITIVES ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // --- ENTITY VALIDATION BLUEPRINTS ---
+    function isValidRiderProfile(data) {
+      return data.userId is string && data.userId == request.auth.uid && data.userId.size() <= 128 &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             data.cityName is string && data.cityName.size() >= 1 && data.cityName.size() <= 80 &&
+             data.languageCode is string && data.languageCode.size() >= 2 && data.languageCode.size() <= 16 &&
+             data.assistantName is string && data.assistantName.size() >= 1 && data.assistantName.size() <= 32 &&
+             data.vehicleMode in ['BIKE', 'SCOOTER', 'EV_SCOOTER', 'CYCLE'] &&
+             data.fuelType in ['PETROL', 'ELECTRIC', 'CNG', 'NONE'] &&
+             data.mileageKmPerUnit is number && data.mileageKmPerUnit >= 0 && data.mileageKmPerUnit <= 500 &&
+             data.currentFuelPercent is int && data.currentFuelPercent >= 0 && data.currentFuelPercent <= 100 &&
+             data.selectedPackagesCsv is string && data.selectedPackagesCsv.size() <= 1200 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidOrderRecord(data) {
+      return data.userId is string && data.userId == request.auth.uid && data.userId.size() <= 128 &&
+             data.platformName is string && data.platformName.size() >= 1 && data.platformName.size() <= 64 &&
+             data.packageName is string && data.packageName.size() <= 128 &&
+             data.restaurantName is string && data.restaurantName.size() >= 1 && data.restaurantName.size() <= 120 &&
+             data.pickupArea is string && data.pickupArea.size() <= 160 &&
+             data.dropArea is string && data.dropArea.size() <= 160 &&
+             data.distanceKm is number && data.distanceKm >= 0 && data.distanceKm <= 500 &&
+             data.estimatedMinutes is int && data.estimatedMinutes >= 0 && data.estimatedMinutes <= 600 &&
+             data.trafficLevel in ['Light', 'Moderate', 'Heavy'] &&
+             data.grossPayInr is number && data.grossPayInr >= 0 && data.grossPayInr <= 100000 &&
+             data.fuelCostInr is number && data.fuelCostInr >= 0 && data.fuelCostInr <= 25000 &&
+             data.netPayInr is number && data.netPayInr >= -25000 && data.netPayInr <= 100000 &&
+             data.competingRidersCount is int && data.competingRidersCount >= 0 && data.competingRidersCount <= 500 &&
+             data.status in ['INCOMING', 'ACCEPTED', 'PICKED_UP', 'DELIVERED', 'DECLINED'] &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidShiftReport(data) {
+      return data.userId is string && data.userId == request.auth.uid && data.userId.size() <= 128 &&
+             data.deliveriesDone is int && data.deliveriesDone >= 0 && data.deliveriesDone <= 1000 &&
+             data.declinedCount is int && data.declinedCount >= 0 && data.declinedCount <= 1000 &&
+             data.totalDistanceKm is number && data.totalDistanceKm >= 0 && data.totalDistanceKm <= 5000 &&
+             data.totalGrossInr is number && data.totalGrossInr >= 0 && data.totalGrossInr <= 500000 &&
+             data.totalFuelCostInr is number && data.totalFuelCostInr >= 0 && data.totalFuelCostInr <= 100000 &&
+             data.totalNetProfitInr is number && data.totalNetProfitInr >= -100000 && data.totalNetProfitInr <= 500000 &&
+             data.totalLossInr is number && data.totalLossInr >= 0 && data.totalLossInr <= 100000 &&
+             data.remainingFuelPercent is int && data.remainingFuelPercent >= 0 && data.remainingFuelPercent <= 100 &&
+             data.remainingRangeKm is int && data.remainingRangeKm >= 0 && data.remainingRangeKm <= 2000 &&
+             data.appBreakdownSummary is string && data.appBreakdownSummary.size() <= 2000 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidChatTurn(data) {
+      return data.userId is string && data.userId == request.auth.uid && data.userId.size() <= 128 &&
+             data.role in ['user', 'model'] &&
+             data.text is string && data.text.size() >= 1 && data.text.size() <= 2000 &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    // --- COLLECTION RULES ---
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'displayName', 'cityName', 'languageCode', 'assistantName',
+                         'vehicleMode', 'fuelType', 'mileageKmPerUnit', 'currentFuelPercent',
+                         'selectedPackagesCsv', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'displayName', 'cityName', 'languageCode', 'assistantName',
+                         'vehicleMode', 'fuelType', 'mileageKmPerUnit', 'currentFuelPercent',
+                         'selectedPackagesCsv', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidRiderProfile(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidRiderProfile(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'displayName', 'cityName', 'languageCode', 'assistantName',
+                         'vehicleMode', 'fuelType', 'mileageKmPerUnit', 'currentFuelPercent',
+                         'selectedPackagesCsv', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      // User-scoped delivery orders
+      match /orders/{orderId} {
+        allow get: if isOwner(userId) && isValidId(orderId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(orderId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'platformName', 'packageName', 'restaurantName',
+                           'pickupArea', 'dropArea', 'distanceKm', 'estimatedMinutes',
+                           'trafficLevel', 'grossPayInr', 'fuelCostInr', 'netPayInr',
+                           'competingRidersCount', 'status', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'platformName', 'packageName', 'restaurantName',
+                           'pickupArea', 'dropArea', 'distanceKm', 'estimatedMinutes',
+                           'trafficLevel', 'grossPayInr', 'fuelCostInr', 'netPayInr',
+                           'competingRidersCount', 'status', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidOrderRecord(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(orderId) &&
+                         isValidOrderRecord(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         !(existing().status in ['DELIVERED', 'DECLINED']) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'status', 'distanceKm', 'estimatedMinutes', 'trafficLevel',
+                           'fuelCostInr', 'netPayInr', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(orderId);
+      }
+
+      // User-scoped saved end-of-shift breakdown reports
+      match /shiftReports/{reportId} {
+        allow get: if isOwner(userId) && isValidId(reportId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(reportId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'deliveriesDone', 'declinedCount', 'totalDistanceKm',
+                           'totalGrossInr', 'totalFuelCostInr', 'totalNetProfitInr',
+                           'totalLossInr', 'remainingFuelPercent', 'remainingRangeKm',
+                           'appBreakdownSummary', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'deliveriesDone', 'declinedCount', 'totalDistanceKm',
+                           'totalGrossInr', 'totalFuelCostInr', 'totalNetProfitInr',
+                           'totalLossInr', 'remainingFuelPercent', 'remainingRangeKm',
+                           'appBreakdownSummary', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidShiftReport(incoming());
+
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(reportId);
+      }
+
+      // User-scoped Gemini multi-turn co-pilot history
+      match /chatTurns/{turnId} {
+        allow get: if isOwner(userId) && isValidId(turnId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(turnId) &&
+                         incoming().keys().hasAll(['userId', 'role', 'text', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'role', 'text', 'createdAt']) &&
+                         isValidChatTurn(incoming());
+
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(turnId);
+      }
+    }
+  }
+}

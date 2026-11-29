@@ -29,6 +29,20 @@ data class RouteSummary(
 )
 
 /**
+ * Alternate route option returned when the rider asks "is there any other route?".
+ */
+data class AlternateRouteOption(
+    val id: String,
+    val label: String,
+    val distanceKm: Double,
+    val estimatedMinutes: Int,
+    val trafficLevel: String,
+    val summaryNote: String,
+    val isRecommended: Boolean = false,
+    val points: List<GeoPointData> = emptyList()
+)
+
+/**
  * Pluggable routing interface so the free OSRM public server can be swapped for
  * Google Routes API without changing UI or ViewModel logic.
  */

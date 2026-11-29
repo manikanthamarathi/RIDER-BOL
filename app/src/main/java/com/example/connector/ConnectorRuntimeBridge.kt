@@ -3,6 +3,7 @@ package com.example.connector
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
 import androidx.core.app.NotificationManagerCompat
 import com.example.core.RiderAppsCatalog
@@ -50,6 +51,12 @@ object ConnectorRuntimeBridge {
     private val _lastAccessibilityEventSummary = MutableStateFlow("Idle — only ticked delivery apps are observed")
     val lastAccessibilityEventSummary: StateFlow<String> = _lastAccessibilityEventSummary.asStateFlow()
 
+    private val _activeDeliveryAppLabel = MutableStateFlow<String?>(null)
+    val activeDeliveryAppLabel: StateFlow<String?> = _activeDeliveryAppLabel.asStateFlow()
+
+    private val _activeDeliveryAppPackage = MutableStateFlow<String?>(null)
+    val activeDeliveryAppPackage: StateFlow<String?> = _activeDeliveryAppPackage.asStateFlow()
+
     private val _parsedOrderEvents = MutableSharedFlow<OrderRecordEntity>(extraBufferCapacity = 8)
     val parsedOrderEvents: SharedFlow<OrderRecordEntity> = _parsedOrderEvents.asSharedFlow()
 
@@ -77,6 +84,11 @@ object ConnectorRuntimeBridge {
         _lastAccessibilityEventSummary.value = summary
     }
 
+    fun setActiveDeliveryApp(appLabel: String?, packageName: String? = null) {
+        _activeDeliveryAppLabel.value = appLabel
+        _activeDeliveryAppPackage.value = if (appLabel.isNullOrBlank()) null else packageName?.takeIf { it.isNotBlank() }
+    }
+
     fun emitParsedOrder(order: OrderRecordEntity) {
         _parsedOrderEvents.tryEmit(order)
     }
@@ -92,8 +104,20 @@ object ConnectorRuntimeBridge {
     fun dispatchActionWithRules(
         action: RiderAppAction,
         candidateLabels: List<String>,
-        candidateViewIds: List<String>
+        candidateViewIds: List<String>,
+        targetPackageName: String? = null
     ): ActionDispatchResult {
+        // Tier 1: Try triggering the delivery notification's own Accept/Decline PendingIntent first
+        val tier1 = Tier1NotificationActionHelper.triggerAction(targetPackageName, action)
+        if (tier1.triggered) {
+            return ActionDispatchResult(
+                dispatchedViaAccessibility = true,
+                buttonNotFound = false,
+                message = tier1.message
+            )
+        }
+
+        // Tier 2: Safe user-initiated Accessibility UI click fallback
         val executor = accessibilityRuleExecutor
         return if (executor != null) {
             executor.invoke(action, candidateLabels.ifEmpty { action.buttonKeywords }, candidateViewIds)
@@ -101,7 +125,7 @@ object ConnectorRuntimeBridge {
             ActionDispatchResult(
                 dispatchedViaAccessibility = false,
                 buttonNotFound = true,
-                message = "Accessibility connector is off — please tap ${action.displayLabel} manually in your delivery app."
+                message = "No notification button & Accessibility connector is off — please tap ${action.displayLabel} manually in your delivery app."
             )
         }
     }
@@ -154,6 +178,20 @@ object ConnectorStatusHelper {
 
     fun openAccessibilitySettings(context: Context) {
         val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    }
+
+    fun isOverlayPermissionGranted(context: Context): Boolean {
+        return Settings.canDrawOverlays(context)
+    }
+
+    fun openOverlayPermissionSettings(context: Context) {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:${context.packageName}")
+        ).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(intent)

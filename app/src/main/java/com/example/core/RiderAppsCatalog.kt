@@ -61,6 +61,41 @@ object RiderAppsCatalog {
             needsInspectorLog = true
         ),
         RiderAppOption(
+            id = "loadshare",
+            name = "LoadShare Delivery",
+            packageName = "com.loadshare.deliveryapp",
+            category = "Hyperlocal / Food",
+            needsInspectorLog = false
+        ),
+        RiderAppOption(
+            id = "blinkit",
+            name = "Blinkit Partner",
+            packageName = "",
+            category = "Quick Commerce",
+            needsInspectorLog = true
+        ),
+        RiderAppOption(
+            id = "porter",
+            name = "Porter Partner",
+            packageName = "",
+            category = "Parcel / Logistics",
+            needsInspectorLog = true
+        ),
+        RiderAppOption(
+            id = "deliveroo",
+            name = "Deliveroo Rider",
+            packageName = "",
+            category = "Food",
+            needsInspectorLog = true
+        ),
+        RiderAppOption(
+            id = "choice",
+            name = "Choice Delivery",
+            packageName = "",
+            category = "Food / Grocery",
+            needsInspectorLog = true
+        ),
+        RiderAppOption(
             id = "ola",
             name = "Ola Driver",
             packageName = "",

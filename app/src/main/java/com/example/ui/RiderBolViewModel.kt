@@ -1,13 +1,17 @@
 package com.example.ui
 
+import android.Manifest
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.Settings
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.briefing.BriefingTriggerSource
@@ -18,7 +22,9 @@ import com.example.briefing.LeavingHomeTriggerBus
 import com.example.connector.ActionDispatchResult
 import com.example.connector.ConnectorRuntimeBridge
 import com.example.connector.ConnectorStatusHelper
+import com.example.connector.LiveNavigationHelper
 import com.example.connector.RiderAppAction
+import com.example.connector.Tier1NotificationActionHelper
 import com.example.connector.adapters.AdapterRegistry
 import com.example.connector.adapters.DeliveryAppAdapter
 import com.example.core.CompetitionAssessment
@@ -37,6 +43,7 @@ import com.example.core.RiderLanguage
 import com.example.core.VehicleEconomics
 import com.example.core.VehicleHealthEngine
 import com.example.core.VehicleHealthSnapshot
+import com.example.core.VehicleMode
 import com.example.data.DailyEarningsSummary
 import com.example.data.InspectorLogEntity
 import com.example.data.OrderRecordEntity
@@ -44,6 +51,24 @@ import com.example.data.OrderStatus
 import com.example.data.RiderDatabase
 import com.example.data.RiderProfileEntity
 import com.example.data.RiderRepository
+import com.example.earnings.RiderSupportTicket
+import com.example.earnings.SupportTicketCategory
+import com.example.earnings.SupportTicketStatus
+import com.example.cloud.CloudShiftReport
+import com.example.cloud.FirestoreRiderRepository
+import com.example.orderbrief.AvailableDeliveriesBriefing
+import com.example.orderbrief.DeliveryMilestoneStage
+import com.example.orderbrief.MilestonePermissionPrompt
+import com.example.orderbrief.MultiOrderAndShiftLedger
+import com.example.orderbrief.OrderRankingStrategy
+import com.example.orderbrief.RankedOrderOffer
+import com.example.orderbrief.RideLifecycleManager
+import com.example.orderbrief.RideLifecycleSnapshot
+import com.example.orderbrief.RideMilestoneEngine
+import com.example.orderbrief.RideStage
+import com.example.orderbrief.ShiftLedgerReport
+import com.example.orderbrief.ShiftLossEntry
+import com.example.routing.AlternateRouteOption
 import com.example.routing.GeoPointData
 import com.example.routing.GoogleRoutesProvider
 import com.example.routing.OsrmRouteProvider
@@ -52,20 +77,32 @@ import com.example.routing.RouteSummary
 import com.example.telemetry.BatteryTelemetry
 import com.example.telemetry.DeviceTelemetryProvider
 import com.example.telemetry.WeatherSnapshot
+import com.example.overlay.FloatingCopilotOverlayService
+import com.example.overlay.FloatingOverlayCommand
 import com.example.ui.components.VoiceSetupStep
 import com.example.ui.components.WisprVoiceOverlayState
 import com.example.voice.AiResponseState
+import com.example.voice.AiShiftCoachInsight
 import com.example.voice.ContinuousVoiceEvent
 import com.example.voice.ContinuousVoiceMode
+import com.example.voice.CopilotChatTurn
+import com.example.voice.GeminiFallbackClient
 import com.example.voice.IntentPhraseBank
+import com.example.voice.RiderAiModelMode
 import com.example.voice.RiderAiService
+import com.example.voice.RiderAudioRecorder
 import com.example.voice.RiderIntent
 import com.example.voice.RiderIntentRouter
+import com.example.voice.ShiftCoachUiState
 import com.example.voice.VoiceEngine
 import com.example.voice.VoiceForegroundService
 import com.example.voice.VoiceState
+import com.example.voice.WakeWordMatcher
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -79,7 +116,8 @@ import kotlin.math.roundToInt
 
 data class ConnectorPermissionState(
     val notificationListenerEnabled: Boolean = false,
-    val accessibilityEnabled: Boolean = false
+    val accessibilityEnabled: Boolean = false,
+    val overlayEnabled: Boolean = false
 )
 
 data class TranslationExchangeState(
@@ -135,11 +173,15 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
 
     private val appContext = application.applicationContext
     private val repository = RiderRepository(RiderDatabase.getInstance(appContext))
+    private val firestoreRepo = FirestoreRiderRepository(appContext)
+    private val audioRecorder = RiderAudioRecorder(appContext)
     private val telemetryProvider = DeviceTelemetryProvider(appContext)
     private val aiService = RiderAiService()
+    private val geminiFallbackClient = GeminiFallbackClient()
     private val voiceEngine = VoiceEngine(appContext)
     private val intentRouter = RiderIntentRouter.fromAssets(appContext)
-    private val routeProvider: RouteProvider = GoogleRoutesProvider(OsrmRouteProvider())
+    private val osrmRouteProvider = OsrmRouteProvider()
+    private val routeProvider: RouteProvider = GoogleRoutesProvider(osrmRouteProvider)
     private val geofenceManager = HomeGeofenceManager(appContext)
     val adapterRegistry = AdapterRegistry(appContext)
 
@@ -201,6 +243,100 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
 
     private val _eodAiState = MutableStateFlow<AiResponseState>(AiResponseState.Idle)
     val eodAiState: StateFlow<AiResponseState> = _eodAiState.asStateFlow()
+
+    private val _shiftCoachState = MutableStateFlow<ShiftCoachUiState>(ShiftCoachUiState.Idle)
+    val shiftCoachState: StateFlow<ShiftCoachUiState> = _shiftCoachState.asStateFlow()
+
+    private val _copilotHistory = MutableStateFlow<List<CopilotChatTurn>>(emptyList())
+    val copilotHistory: StateFlow<List<CopilotChatTurn>> = _copilotHistory.asStateFlow()
+
+    private val _rankingStrategy = MutableStateFlow(OrderRankingStrategy.BEST_PROFIT)
+    val rankingStrategy: StateFlow<OrderRankingStrategy> = _rankingStrategy.asStateFlow()
+
+    private val _briefSpokenOrderId = MutableStateFlow<Long?>(null)
+
+    private val _shiftLossEntries = MutableStateFlow<List<ShiftLossEntry>>(emptyList())
+
+    private val _supportTickets = MutableStateFlow<List<RiderSupportTicket>>(emptyList())
+    val supportTickets: StateFlow<List<RiderSupportTicket>> = _supportTickets.asStateFlow()
+
+    val rankedOffers: StateFlow<List<RankedOrderOffer>> = combine(
+        allOrders,
+        _rankingStrategy,
+        profile
+    ) { orders, strategy, p ->
+        val activeQueue = orders.filter { order ->
+            val st = OrderStatus.fromName(order.status)
+            st == OrderStatus.INCOMING || st == OrderStatus.ACCEPTED || st == OrderStatus.PICKED_UP
+        }
+        MultiOrderAndShiftLedger.rankOffers(activeQueue, strategy, p)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val rideLifecycle: StateFlow<RideLifecycleSnapshot> = combine(
+        activeOrder,
+        profile,
+        _briefSpokenOrderId
+    ) { order, p, spokenId ->
+        val lang = RiderLanguage.fromCode(p.languageCode)
+        val stage = RideLifecycleManager.deriveStage(
+            order = order,
+            isBriefSpoken = order != null && order.id == spokenId
+        )
+        RideLifecycleManager.buildSnapshot(
+            order = order,
+            profile = p,
+            language = lang,
+            overrideStage = stage
+        )
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        RideLifecycleManager.buildSnapshot(null, RiderProfileEntity(), RiderLanguage.ENGLISH)
+    )
+
+    val shiftLedger: StateFlow<ShiftLedgerReport> = combine(
+        allOrders,
+        _shiftLossEntries,
+        profile
+    ) { orders, losses, p ->
+        MultiOrderAndShiftLedger.buildShiftLedgerReport(orders, losses, p)
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        MultiOrderAndShiftLedger.buildShiftLedgerReport(emptyList(), emptyList())
+    )
+
+    private val _activeMilestonePrompt = MutableStateFlow<MilestonePermissionPrompt?>(null)
+    val activeMilestonePrompt: StateFlow<MilestonePermissionPrompt?> = _activeMilestonePrompt.asStateFlow()
+
+    private val _availableDeliveriesBriefing = MutableStateFlow<AvailableDeliveriesBriefing?>(null)
+    val availableDeliveriesBriefing: StateFlow<AvailableDeliveriesBriefing?> = _availableDeliveriesBriefing.asStateFlow()
+
+    private val _alternateRoutes = MutableStateFlow<List<AlternateRouteOption>>(emptyList())
+    val alternateRoutes: StateFlow<List<AlternateRouteOption>> = _alternateRoutes.asStateFlow()
+
+    private val _isAlternateRoutesLoading = MutableStateFlow(false)
+    val isAlternateRoutesLoading: StateFlow<Boolean> = _isAlternateRoutesLoading.asStateFlow()
+
+    private val _aiModelMode = MutableStateFlow(RiderAiModelMode.STANDARD_GROUNDED)
+    val aiModelMode: StateFlow<RiderAiModelMode> = _aiModelMode.asStateFlow()
+
+    private val _isRecordingAudioNote = MutableStateFlow(false)
+    val isRecordingAudioNote: StateFlow<Boolean> = _isRecordingAudioNote.asStateFlow()
+
+    private val _audioTranscriptState = MutableStateFlow<AiResponseState>(AiResponseState.Idle)
+    val audioTranscriptState: StateFlow<AiResponseState> = _audioTranscriptState.asStateFlow()
+
+    private val _savedCloudShiftReports = MutableStateFlow<List<CloudShiftReport>>(emptyList())
+    val savedCloudShiftReports: StateFlow<List<CloudShiftReport>> = _savedCloudShiftReports.asStateFlow()
+
+    private val _isSavingShiftToCloud = MutableStateFlow(false)
+    val isSavingShiftToCloud: StateFlow<Boolean> = _isSavingShiftToCloud.asStateFlow()
+
+    private val _lastCloudShiftSaveMessage = MutableStateFlow<String?>(null)
+    val lastCloudShiftSaveMessage: StateFlow<String?> = _lastCloudShiftSaveMessage.asStateFlow()
+
+    private var cloudShiftReportsJob: Job? = null
 
     private val _competitionAssessment = MutableStateFlow<CompetitionAssessment?>(null)
     val competitionAssessment: StateFlow<CompetitionAssessment?> = _competitionAssessment.asStateFlow()
@@ -279,6 +415,18 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
     private val _wisprOverlayState = MutableStateFlow(WisprVoiceOverlayState())
     val wisprOverlayState: StateFlow<WisprVoiceOverlayState> = _wisprOverlayState.asStateFlow()
 
+    private val _customerLanguage = MutableStateFlow(RiderLanguage.ENGLISH)
+    val customerLanguage: StateFlow<RiderLanguage> = _customerLanguage.asStateFlow()
+
+    private val _isCustomerVoiceListening = MutableStateFlow(false)
+    val isCustomerVoiceListening: StateFlow<Boolean> = _isCustomerVoiceListening.asStateFlow()
+
+    private val _isRiderReplyVoiceListening = MutableStateFlow(false)
+    val isRiderReplyVoiceListening: StateFlow<Boolean> = _isRiderReplyVoiceListening.asStateFlow()
+
+    val activeDeliveryAppLabel: StateFlow<String?> = ConnectorRuntimeBridge.activeDeliveryAppLabel
+    val activeDeliveryAppPackage: StateFlow<String?> = ConnectorRuntimeBridge.activeDeliveryAppPackage
+
     fun getVoicePhraseBank(language: RiderLanguage): IntentPhraseBank? =
         intentRouter.getPhraseBank(language)
 
@@ -324,13 +472,7 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
                 startLeavingHomeBriefing(BriefingTriggerSource.HOME_GEOFENCE_EXIT)
             }
         }
-        // Part 3: Pause continuous background SpeechRecognizer while TTS speaks or single-shot mic runs.
-        viewModelScope.launch {
-            voiceEngine.voiceState.collect { state ->
-                VoiceForegroundService.setTtsSpeakingGate(appContext, state == VoiceState.SPEAKING)
-                VoiceForegroundService.setManualMicGate(appContext, state == VoiceState.LISTENING)
-            }
-        }
+        // Part 3: VoiceEngine atomically manages TTS & manual mic gates on its background worker.
         // Part 4: Keep Foreground Service notification & Accept/Decline gate synced with profile + pending order.
         viewModelScope.launch {
             combine(profile, _pendingConfirmation, activeOrder) { p, pending, order ->
@@ -351,6 +493,11 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
                     awaitingConfirmation = awaitingOrderConfirm,
                     orderSummary = summary
                 )
+                FloatingCopilotOverlayService.updateStatus(
+                    context = appContext,
+                    assistantName = p.assistantName.ifBlank { WakeWordMatcher.DEFAULT_WAKE_NAME },
+                    statusLine = summary.ifBlank { "Say \"${p.assistantName.ifBlank { WakeWordMatcher.DEFAULT_WAKE_NAME }}\"" }
+                )
             }
         }
         // Part 5: Handle zero-touch wake-word detections, continuous commands, and persistent notification actions.
@@ -361,12 +508,18 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
                         vibrateShort()
                         val lang = RiderLanguage.fromCode(profile.value.languageCode)
                         _lastVoiceCommand.value = VoiceCommandFeedback(
-                            spokenText = "Hey ${event.assistantName}",
-                            actionSummary = "Wake Word Active",
+                            spokenText = event.assistantName,
+                            actionSummary = "Listening",
                             mode = VoiceControlMode.GENERAL
                         )
-                        postBanner("${event.assistantName} is awake — speak your command now!")
-                        voiceEngine.speak("Yes, I'm listening.", lang)
+                        postBanner("${event.assistantName} is awake — speak your command now.")
+                        FloatingCopilotOverlayService.updateStatus(
+                            context = appContext,
+                            statusLine = "Listening in ${lang.nativeName}…"
+                        )
+                        voiceEngine.speak("Yes, listening.", lang) {
+                            VoiceForegroundService.armImmediateFollowUp(appContext)
+                        }
                     }
                     is ContinuousVoiceEvent.SpokenCommandReady -> {
                         vibrateShort()
@@ -395,6 +548,17 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
                 translateCustomerReplyAloud(chatEvent.sanitizedMessage)
             }
         }
+        // Part 7: Handle actions tapped on the Floating Overlay HUD displayed over connected delivery apps.
+        viewModelScope.launch {
+            FloatingCopilotOverlayService.commands.collect { cmd ->
+                when (cmd) {
+                    FloatingOverlayCommand.OPEN_MIC -> toggleVoiceListening(VoiceControlMode.GENERAL)
+                    FloatingOverlayCommand.TODAY_ANALYSIS -> analyzeTodayForRider()
+                    FloatingOverlayCommand.TRANSLATE_CUSTOMER -> listenToCustomerAndTranslateToRider()
+                    FloatingOverlayCommand.OPEN_APP -> Unit
+                }
+            }
+        }
     }
 
     fun loadInstalledAppsList() {
@@ -406,8 +570,25 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
     fun refreshConnectorPermissions() {
         _connectorPermissions.value = ConnectorPermissionState(
             notificationListenerEnabled = ConnectorStatusHelper.isNotificationListenerEnabled(appContext),
-            accessibilityEnabled = ConnectorStatusHelper.isAccessibilityServiceEnabled(appContext)
+            accessibilityEnabled = ConnectorStatusHelper.isAccessibilityServiceEnabled(appContext),
+            overlayEnabled = ConnectorStatusHelper.isOverlayPermissionGranted(appContext)
         )
+    }
+
+    /**
+     * Automatically starts continuous wake-word listening once microphone permission is granted
+     * so calling "Rider Bol" (or the rider's custom wake name) works without tapping anything.
+     */
+    fun ensureAutoHandsFreeMicStarted() {
+        val p = profile.value
+        if (!p.wakeWordEnabled || VoiceForegroundService.isRunning.value) return
+        val hasMic = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasMic) {
+            setVoiceForegroundEnabled(true)
+        }
     }
 
     fun refreshPreRideTelemetry() {
@@ -585,7 +766,8 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
             buttonLabel = "Confirm Accept"
         )
         postBanner("New order parsed from ${order.platformName} — net ₹${order.netPayInr.roundToInt()} after fuel.")
-        voiceEngine.speak(shortBrief, lang)
+        viewModelScope.launch { firestoreRepo.syncOrderRecord(order) }
+        speakAiResponseAndAutoListen(shortBrief, lang, expectFollowUp = true)
         refreshRouteMap()
     }
 
@@ -634,7 +816,7 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun updateAssistantWakeSettings(assistantName: String, wakeWordEnabled: Boolean) {
-        val cleanName = assistantName.trim().ifBlank { "Diya" }
+        val cleanName = assistantName.trim().ifBlank { WakeWordMatcher.DEFAULT_WAKE_NAME }
         viewModelScope.launch {
             val updated = profile.value.copy(
                 assistantName = cleanName,
@@ -642,16 +824,16 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
             )
             repository.saveProfile(updated)
             postBanner(
-                if (wakeWordEnabled) "Wake word set to \"Hey $cleanName\" — say her name hands-free."
-                else "Wake word paused — tap orb or headset key to speak."
+                if (wakeWordEnabled) "Wake name set to \"$cleanName\" — call it hands-free anytime."
+                else "Auto wake-word paused — tap mic to speak."
             )
         }
     }
 
     fun previewAssistantGreeting(assistantName: String, language: RiderLanguage) {
-        val cleanName = assistantName.trim().ifBlank { "Diya" }
+        val cleanName = assistantName.trim().ifBlank { WakeWordMatcher.DEFAULT_WAKE_NAME }
         voiceEngine.speak(
-            "Hi! I am $cleanName, your Rider Bol voice co-pilot. Just say Hey $cleanName anytime while riding.",
+            "Hello, I am $cleanName. Say $cleanName anytime while riding.",
             language
         )
     }
@@ -692,7 +874,7 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
                 current.copy(
                     hasCompletedIntro = true,
                     languageCode = selectedLanguage.code,
-                    assistantName = assistantName.trim().ifBlank { "Diya" }
+                    assistantName = assistantName.trim().ifBlank { WakeWordMatcher.DEFAULT_WAKE_NAME }
                 )
             )
         }
@@ -707,17 +889,54 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
     fun completePlaceholderLogin(name: String, phone: String) {
         viewModelScope.launch {
             val current = profile.value
-            repository.saveProfile(
-                current.copy(
-                    name = name.trim(),
-                    phoneNumber = phone.trim(),
-                    isAuthenticated = true,
-                    hasCompletedIntro = true
-                )
+            val updated = current.copy(
+                name = name.trim(),
+                phoneNumber = phone.trim(),
+                isAuthenticated = true,
+                hasCompletedIntro = true
             )
+            repository.saveProfile(updated)
+            firestoreRepo.syncRiderProfile(updated)
             val lang = RiderLanguage.fromCode(current.languageCode)
             voiceEngine.previewGreetingIfInstalled(lang)
         }
+    }
+
+    fun onFirebaseUserAuthenticated(uid: String, displayName: String?) {
+        cloudShiftReportsJob?.cancel()
+        viewModelScope.launch {
+            val current = profile.value
+            val resolvedName = current.name.ifBlank { displayName?.trim().orEmpty() }
+            val updated = current.copy(
+                name = resolvedName,
+                isAuthenticated = true,
+                hasCompletedIntro = true
+            )
+            if (updated != current) {
+                repository.saveProfile(updated)
+            }
+            firestoreRepo.syncRiderProfile(updated)
+        }
+        cloudShiftReportsJob = viewModelScope.launch {
+            try {
+                firestoreRepo.observeShiftReports().collect { reports ->
+                    _savedCloudShiftReports.value = reports
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Error already logged cleanly by FirestoreRiderRepository.handleFirestoreError
+            }
+        }
+    }
+
+    fun onBeforeFirebaseSignOut() {
+        cloudShiftReportsJob?.cancel()
+        cloudShiftReportsJob = null
+        _savedCloudShiftReports.value = emptyList()
+        _lastCloudShiftSaveMessage.value = null
+        _activeMilestonePrompt.value = null
+        _pendingConfirmation.value = null
     }
 
     fun signOutLocal() {
@@ -729,13 +948,16 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
     fun saveFullProfile(updated: RiderProfileEntity) {
         viewModelScope.launch {
             repository.saveProfile(updated)
-            postBanner("Profile & vehicle rules saved on device")
+            firestoreRepo.syncRiderProfile(updated)
+            postBanner("Profile & vehicle rules saved and synced to cloud")
         }
     }
 
     fun updateFuelPercent(percent: Int) {
         viewModelScope.launch {
-            repository.saveProfile(profile.value.copy(currentFuelPercent = percent.coerceIn(0, 100)))
+            val updated = profile.value.copy(currentFuelPercent = percent.coerceIn(0, 100))
+            repository.saveProfile(updated)
+            firestoreRepo.syncRiderProfile(updated)
         }
     }
 
@@ -752,9 +974,25 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch {
             val current = profile.value
+            val customApps = RiderRepository.parseCustomApps(current.customAppsSerialized)
             val set = RiderRepository.parseSelectedPackages(current.selectedPackagesCsv).toMutableSet()
-            if (!set.add(packageName)) {
+            val added = set.add(packageName)
+            if (!added) {
                 set.remove(packageName)
+                if (ConnectorRuntimeBridge.activeDeliveryAppPackage.value.equals(packageName, ignoreCase = true)) {
+                    val nextPkg = set.firstOrNull()
+                    if (nextPkg != null) {
+                        ConnectorRuntimeBridge.setActiveDeliveryApp(
+                            RiderAppsCatalog.labelForPackage(nextPkg, customApps),
+                            nextPkg
+                        )
+                    } else {
+                        ConnectorRuntimeBridge.setActiveDeliveryApp(null, null)
+                    }
+                }
+            } else {
+                val appLabel = RiderAppsCatalog.labelForPackage(packageName, customApps)
+                ConnectorRuntimeBridge.setActiveDeliveryApp(appLabel, packageName)
             }
             repository.saveProfile(current.copy(selectedPackagesCsv = set.joinToString(",")))
         }
@@ -787,7 +1025,55 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
                     selectedPackagesCsv = selected.joinToString(",")
                 )
             )
-            postBanner("Added & ticked $cleanName ($cleanPkg)")
+            ConnectorRuntimeBridge.setActiveDeliveryApp(cleanName, cleanPkg)
+            postBanner("Connected $cleanName — tap Open HUD to launch with Rider Bol above it.")
+        }
+    }
+
+    /**
+     * Launches any connected delivery app on the rider's device and immediately attaches
+     * the Rider Bol Floating HUD bar + arms steady hands-free wake-word standby.
+     */
+    fun launchConnectedAppWithHud(packageName: String, appLabel: String) {
+        val cleanPkg = packageName.trim()
+        if (cleanPkg.isBlank()) {
+            postBanner("Link an installed app first before launching with HUD.", isAlert = true)
+            return
+        }
+        val cleanLabel = appLabel.trim().ifBlank { cleanPkg }
+        val wakeName = profile.value.assistantName.trim().ifBlank { WakeWordMatcher.DEFAULT_WAKE_NAME }
+
+        ConnectorRuntimeBridge.setActiveDeliveryApp(cleanLabel, cleanPkg)
+        ensureAutoHandsFreeMicStarted()
+
+        val canOverlay = Settings.canDrawOverlays(appContext)
+        if (canOverlay) {
+            FloatingCopilotOverlayService.showForDeliveryApp(
+                context = appContext,
+                appLabel = cleanLabel,
+                assistantName = wakeName,
+                statusLine = "Steady standby · Say \"$wakeName\"",
+                appPackageName = cleanPkg
+            )
+        }
+
+        val launchIntent = appContext.packageManager.getLaunchIntentForPackage(cleanPkg)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (launchIntent != null) {
+            runCatching { appContext.startActivity(launchIntent) }
+                .onSuccess {
+                    if (canOverlay) {
+                        postBanner("Opened $cleanLabel with Rider Bol Floating HUD active.")
+                    } else {
+                        postBanner("Opened $cleanLabel — enable Floating Bar permission in Connector so Rider Bol floats on top.")
+                    }
+                }
+                .onFailure {
+                    postBanner("Could not launch $cleanLabel ($cleanPkg).", isAlert = true)
+                }
+        } else {
+            postBanner("$cleanLabel ($cleanPkg) is not installed on this device.", isAlert = true)
         }
     }
 
@@ -920,18 +1206,43 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
 
     fun startNavigationForActiveOrder() {
         vibrateShort()
-        val target = NavigationRouteHelper.resolveTarget(activeOrder.value, profile.value)
+        val p = profile.value
+        val target = NavigationRouteHelper.resolveTarget(activeOrder.value, p)
         if (target == null) {
-            speakAndShow("No active pickup or drop route yet. Load a Test Order or accept a delivery first.")
+            speakAndShow("No active pickup or drop route yet. Accept or open a delivery order first.")
             return
         }
-        val launched = NavigationRouteHelper.launchTurnByTurnNavigation(appContext, target)
+        val vehicleMode = VehicleMode.fromName(p.vehicleMode)
+        val launched = LiveNavigationHelper.launchTwoWheelerNavigation(
+            context = appContext,
+            destinationQuery = target.destinationQuery,
+            vehicleMode = vehicleMode
+        )
         if (launched) {
-            speakAndShow("Starting navigation to ${target.title}.")
+            speakAndShow("Starting ${vehicleMode.label} navigation to ${target.title}.")
         } else {
             val msg = "No maps app installed on this device. Destination: ${target.destinationQuery}"
             postBanner(msg, isAlert = true)
-            voiceEngine.speak("No maps app found. Destination is ${target.title}.", RiderLanguage.fromCode(profile.value.languageCode))
+            voiceEngine.speak("No maps app found. Destination is ${target.title}.", RiderLanguage.fromCode(p.languageCode))
+        }
+    }
+
+    fun navigateToOrder(order: OrderRecordEntity) {
+        vibrateShort()
+        val p = profile.value
+        val target = NavigationRouteHelper.resolveTarget(order, p)
+        val query = target?.destinationQuery ?: "${order.restaurantName}, ${p.cityName}"
+        val title = target?.title ?: order.restaurantName
+        val vehicleMode = VehicleMode.fromName(p.vehicleMode)
+        val launched = LiveNavigationHelper.launchTwoWheelerNavigation(
+            context = appContext,
+            destinationQuery = query,
+            vehicleMode = vehicleMode
+        )
+        if (launched) {
+            speakAndShow("Starting ${vehicleMode.label} navigation to $title.")
+        } else {
+            postBanner("No maps app found. Destination: $query", isAlert = true)
         }
     }
 
@@ -956,13 +1267,14 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
         val activeMode = _voiceControlMode.value
         _voiceControlMode.value = VoiceControlMode.GENERAL
 
-        val hasPending = _pendingConfirmation.value != null
+        val hasPending = _pendingConfirmation.value != null || _activeMilestonePrompt.value != null
         val intent = intentRouter.parse(rawText, lang, awaitingConfirmation = hasPending)
 
         // SOS always overrides even when in dedicated AI Support listening mode.
         if (intent == RiderIntent.TriggerSos) {
             _lastVoiceCommand.value = VoiceCommandFeedback(rawText, "SOS Emergency", activeMode)
             _pendingConfirmation.value = null
+            _activeMilestonePrompt.value = null
             triggerSosFlow()
             return
         }
@@ -991,7 +1303,18 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
             is RiderIntent.TranslateChatForCustomer -> "Translating Chat"
             RiderIntent.CheckCompetition -> "Competition Check"
             RiderIntent.PreRidePlan -> "Pre-Ride Status"
+            RiderIntent.DailyAnalysis -> "Today's Analysis"
+            RiderIntent.CustomerVoiceTranslate -> "Customer Voice Translate"
             RiderIntent.EarningsSummary -> "Earnings Summary"
+            is RiderIntent.OpenDeliveryApp -> "Opening ${intent.appQuery}"
+            RiderIntent.TellAvailableDeliveries -> "Live Orders Briefing"
+            RiderIntent.SuggestAlternateRoute -> "Alternate Routes"
+            RiderIntent.FilterHighPriceLowDistance -> "High Pay / Low KM Filter"
+            RiderIntent.MilestoneArrivedRestaurant -> "Reached Hotel Update"
+            RiderIntent.MilestoneLeavingRestaurant -> "Leaving Hotel Update"
+            RiderIntent.MilestoneNearCustomer -> "Near Customer + Call"
+            RiderIntent.CustomerWantsToSpeak -> "Transferring Customer Call"
+            RiderIntent.CloseShiftSummary -> "Closing Shift & Cloud Report"
             is RiderIntent.AskAiQuestion -> "AI Support Inquiry"
         }
         _lastVoiceCommand.value = VoiceCommandFeedback(rawText, actionSummary, VoiceControlMode.GENERAL)
@@ -999,9 +1322,20 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
         when (intent) {
             RiderIntent.TriggerSos -> {
                 _pendingConfirmation.value = null
+                _activeMilestonePrompt.value = null
                 triggerSosFlow()
             }
-            RiderIntent.ConfirmYes -> confirmPendingVoiceAction()
+            RiderIntent.ConfirmYes -> {
+                if (_pendingConfirmation.value != null) {
+                    confirmPendingVoiceAction()
+                } else if (_activeMilestonePrompt.value != null) {
+                    val prompt = _activeMilestonePrompt.value
+                    approveActiveMilestoneMessage(customOverride = null)
+                    if (prompt?.offerCallCustomer == true || prompt?.isCallTransfer == true) {
+                        triggerCustomerCallViaApp()
+                    }
+                }
+            }
             RiderIntent.ConfirmNo -> {
                 val pending = _pendingConfirmation.value
                 if (pending is PendingVoiceConfirmation.OrderActionConfirm &&
@@ -1010,8 +1344,11 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
                     // Saying "No" to "Accept? Say yes or no" cleanly declines the incoming order!
                     _pendingConfirmation.value = null
                     executeOrderActionConfirmed(RiderAppAction.DECLINE, OrderStatus.DECLINED)
-                } else {
+                } else if (pending != null) {
                     cancelPendingVoiceAction()
+                } else if (_activeMilestonePrompt.value != null) {
+                    dismissMilestonePrompt()
+                    speakAndShow("Skipped customer update.")
                 }
             }
             RiderIntent.UndoAction -> undoAutoAccept()
@@ -1041,7 +1378,7 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
             RiderIntent.ReadOrderBrief -> {
                 val order = activeOrder.value
                 if (order != null) requestAiOrderBrief(order)
-                else speakAndShow("No active order right now. Tap Test Order or wait for a live delivery alert.")
+                else speakAvailableDeliveriesBriefing()
             }
             RiderIntent.StartNavigation -> startNavigationForActiveOrder()
             RiderIntent.OpenAiSupportMic -> {
@@ -1054,8 +1391,57 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
             is RiderIntent.TranslateChatForCustomer -> translateRiderMessageToCustomer(intent.riderMessage)
             RiderIntent.CheckCompetition -> evaluateOrderCompetition()
             RiderIntent.PreRidePlan -> speakPreRideStatus()
+            RiderIntent.DailyAnalysis -> analyzeTodayForRider()
+            RiderIntent.CustomerVoiceTranslate -> listenToCustomerAndTranslateToRider()
             RiderIntent.EarningsSummary -> requestEndOfDaySummary(speakAloud = true)
-            is RiderIntent.AskAiQuestion -> askGeminiOrderQuestion(intent.question)
+            is RiderIntent.OpenDeliveryApp -> openDeliveryAppByVoice(intent.appQuery)
+            RiderIntent.TellAvailableDeliveries -> speakAvailableDeliveriesBriefing()
+            RiderIntent.SuggestAlternateRoute -> suggestAlternateRoutes(speakAloud = true)
+            RiderIntent.FilterHighPriceLowDistance -> applyHighPriceLowDistanceFilter()
+            RiderIntent.MilestoneArrivedRestaurant -> triggerDeliveryMilestone(DeliveryMilestoneStage.ARRIVED_AT_RESTAURANT)
+            RiderIntent.MilestoneLeavingRestaurant -> triggerDeliveryMilestone(DeliveryMilestoneStage.LEAVING_RESTAURANT)
+            RiderIntent.MilestoneNearCustomer -> triggerDeliveryMilestone(DeliveryMilestoneStage.NEAR_CUSTOMER)
+            RiderIntent.CustomerWantsToSpeak -> handleCustomerCallTransfer()
+            RiderIntent.CloseShiftSummary -> closeShiftAndSaveToCloud()
+            is RiderIntent.AskAiQuestion -> handleVoiceGeminiFlashFallback(intent.question)
+        }
+    }
+
+    /**
+     * Ultra-fast multilingual voice fallback powered by Firebase AI Logic (`gemini-3.5-flash-lite`)
+     * when the offline intent router encounters natural conversational speech.
+     */
+    private fun handleVoiceGeminiFlashFallback(spokenQuestion: String) {
+        val clean = spokenQuestion.trim()
+        if (clean.isBlank()) return
+        val p = profile.value
+        val lang = RiderLanguage.fromCode(p.languageCode)
+        appendCopilotTurn(isUser = true, text = clean)
+        _aiState.value = AiResponseState.Loading
+        if (_wisprOverlayState.value.visible && !_wisprOverlayState.value.isOnboardingSetup) {
+            _wisprOverlayState.update { it.copy(assistantPrompt = "Thinking…") }
+        }
+        viewModelScope.launch {
+            val reply = geminiFallbackClient.replyToUnknownUtterance(
+                utterance = clean,
+                language = lang,
+                profile = p,
+                activeOrder = activeOrder.value
+            )
+            _aiState.value = if (reply.isOfflineFallback) {
+                AiResponseState.Error(
+                    message = reply.errorMessage ?: "Offline voice assistant reply",
+                    offlineFallbackText = reply.spokenText
+                )
+            } else {
+                AiResponseState.Success(reply.spokenText)
+            }
+            appendCopilotTurn(isUser = false, text = reply.spokenText)
+            speakAiResponseAndAutoListen(
+                text = reply.spokenText,
+                language = lang,
+                expectFollowUp = true
+            )
         }
     }
 
@@ -1069,8 +1455,14 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
             return
         }
         vibrateShort()
+        val fuelWarningPrefix = if (targetStatus == OrderStatus.ACCEPTED) {
+            val warning = MultiOrderAndShiftLedger.evaluatePreAcceptFuelWarning(order.distanceKm, profile.value)
+            if (warning.spokenWarning.isNotBlank()) "${warning.spokenWarning} " else ""
+        } else {
+            ""
+        }
         val prompt = when (targetStatus) {
-            OrderStatus.ACCEPTED -> "Accept ${order.restaurantName} for ₹${order.netPayInr.roundToInt()} net? Say yes or no."
+            OrderStatus.ACCEPTED -> "${fuelWarningPrefix}Accept ${order.restaurantName} for ₹${order.netPayInr.roundToInt()} net? Say yes or no."
             OrderStatus.DECLINED -> "Decline this ${order.platformName} order? Say yes or no."
             OrderStatus.DELIVERED -> "Mark ${order.restaurantName} as delivered? Say yes or no."
             else -> "Confirm ${appAction.displayLabel}? Say yes or no."
@@ -1087,7 +1479,11 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
             spokenPrompt = prompt,
             buttonLabel = label
         )
-        voiceEngine.speak(prompt, RiderLanguage.fromCode(profile.value.languageCode))
+        speakAiResponseAndAutoListen(
+            text = prompt,
+            language = RiderLanguage.fromCode(profile.value.languageCode),
+            expectFollowUp = true
+        )
     }
 
     fun confirmPendingVoiceAction() {
@@ -1123,21 +1519,40 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
             adapterRegistry.generic
         }
 
-        val dispatchResult: ActionDispatchResult = when (appAction) {
-            RiderAppAction.ACCEPT -> adapter.accept()
-            RiderAppAction.DECLINE -> adapter.decline()
-            RiderAppAction.PICKED_UP -> adapter.markPickedUp()
-            RiderAppAction.DELIVERED -> adapter.markDelivered()
-            RiderAppAction.CALL_CUSTOMER -> adapter.openCall()
-            RiderAppAction.CHAT_CUSTOMER -> adapter.openChat()
+        val tier1Result = if (order != null && !order.isSimulatedSample &&
+            (appAction == RiderAppAction.ACCEPT || appAction == RiderAppAction.DECLINE)
+        ) {
+            Tier1NotificationActionHelper.triggerAction(order.packageName, appAction)
+        } else {
+            null
+        }
+
+        val dispatchResult: ActionDispatchResult = if (tier1Result?.triggered == true) {
+            ActionDispatchResult(
+                dispatchedViaAccessibility = false,
+                buttonNotFound = false,
+                message = tier1Result.message
+            )
+        } else {
+            when (appAction) {
+                RiderAppAction.ACCEPT -> adapter.accept()
+                RiderAppAction.DECLINE -> adapter.decline()
+                RiderAppAction.PICKED_UP -> adapter.markPickedUp()
+                RiderAppAction.DELIVERED -> adapter.markDelivered()
+                RiderAppAction.CALL_CUSTOMER -> adapter.openCall()
+                RiderAppAction.CHAT_CUSTOMER -> adapter.openChat()
+            }
         }
 
         if (order != null) {
             viewModelScope.launch {
                 repository.updateOrderStatus(order.id, newStatus)
+                firestoreRepo.syncOrderRecord(order, statusOverride = newStatus)
                 if (newStatus == OrderStatus.DELIVERED && order.distanceKm > 0.0) {
                     val p = profile.value
-                    repository.saveProfile(p.copy(odometerKm = p.odometerKm + order.distanceKm))
+                    val updatedProfile = p.copy(odometerKm = p.odometerKm + order.distanceKm)
+                    repository.saveProfile(updatedProfile)
+                    firestoreRepo.syncRiderProfile(updatedProfile)
                 }
             }
         }
@@ -1149,12 +1564,17 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
                 OrderStatus.ACCEPTED -> "Order accepted."
                 OrderStatus.DECLINED -> "Order declined."
                 OrderStatus.PICKED_UP -> "Marked as picked up. Ride safe."
-                OrderStatus.DELIVERED -> "Order delivered. Earnings updated."
+                OrderStatus.DELIVERED -> "Order delivered and saved to your shift report."
                 OrderStatus.INCOMING -> "Order ready."
             }
         }
         postBanner(dispatchResult.message, isAlert = dispatchResult.buttonNotFound)
-        voiceEngine.speak(spokenConfirmation, lang)
+        if (newStatus == OrderStatus.PICKED_UP && order != null) {
+            // Proactively offer Stage 2 customer ETA update when leaving the hotel/restaurant
+            triggerDeliveryMilestone(DeliveryMilestoneStage.LEAVING_RESTAURANT, explicitOrder = order)
+        } else {
+            voiceEngine.speak(spokenConfirmation, lang)
+        }
     }
 
     fun triggerCustomerCallViaApp() {
@@ -1221,17 +1641,44 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
     fun askGeminiOrderQuestion(question: String) {
         if (question.isBlank()) return
         val lang = RiderLanguage.fromCode(profile.value.languageCode)
+        val cleanQuestion = question.trim()
+        appendCopilotTurn(isUser = true, text = cleanQuestion)
+        if (_wisprOverlayState.value.visible && !_wisprOverlayState.value.isOnboardingSetup) {
+            _wisprOverlayState.update { it.copy(assistantPrompt = "Thinking…") }
+        }
         viewModelScope.launch {
+            val liveCount = allOrders.value.count {
+                val st = OrderStatus.fromName(it.status)
+                st == OrderStatus.INCOMING || st == OrderStatus.ACCEPTED
+            }
             aiService.streamOrderQuestion(
                 order = activeOrder.value,
                 profile = profile.value,
-                question = question,
-                language = lang
+                question = cleanQuestion,
+                language = lang,
+                recentHistory = _copilotHistory.value.dropLast(1),
+                earnings = todayEarnings.value,
+                battery = _batteryTelemetry.value,
+                weather = _weatherSnapshot.value,
+                modelMode = _aiModelMode.value,
+                availableOrdersCount = liveCount
             ).collect { state ->
                 _aiState.value = state
                 when (state) {
-                    is AiResponseState.Success -> voiceEngine.speak(state.text, lang)
-                    is AiResponseState.Error -> state.offlineFallbackText?.let { voiceEngine.speak(it, lang) }
+                    is AiResponseState.Streaming -> {
+                        if (_wisprOverlayState.value.visible && !_wisprOverlayState.value.isOnboardingSetup) {
+                            _wisprOverlayState.update { it.copy(assistantPrompt = state.text) }
+                        }
+                    }
+                    is AiResponseState.Success -> {
+                        appendCopilotTurn(isUser = false, text = state.text)
+                        speakAiResponseAndAutoListen(state.text, lang, expectFollowUp = true)
+                    }
+                    is AiResponseState.Error -> {
+                        val spoken = state.offlineFallbackText ?: state.message
+                        appendCopilotTurn(isUser = false, text = spoken)
+                        speakAiResponseAndAutoListen(spoken, lang, expectFollowUp = true)
+                    }
                     else -> Unit
                 }
             }
@@ -1245,10 +1692,14 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
             _aiState.value = AiResponseState.Loading
             val result = aiService.generateOrderBrief(order, profile.value, lang)
             _aiState.value = result
-            when (result) {
-                is AiResponseState.Success -> voiceEngine.speak(result.text, lang)
-                is AiResponseState.Error -> result.offlineFallbackText?.let { voiceEngine.speak(it, lang) }
-                else -> Unit
+            val spoken = when (result) {
+                is AiResponseState.Success -> result.text
+                is AiResponseState.Error -> result.offlineFallbackText.orEmpty()
+                else -> ""
+            }
+            if (spoken.isNotBlank()) {
+                appendCopilotTurn(isUser = false, text = spoken)
+                speakAiResponseAndAutoListen(spoken, lang, expectFollowUp = true)
             }
         }
     }
@@ -1264,10 +1715,544 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
             _aiState.value = AiResponseState.Loading
             val result = aiService.explainCompetitionResult(order, assessment, lang)
             _aiState.value = result
-            when (result) {
-                is AiResponseState.Success -> voiceEngine.speak(result.text, lang)
-                is AiResponseState.Error -> voiceEngine.speak(assessment.offlineSummary, lang)
-                else -> Unit
+            val spoken = when (result) {
+                is AiResponseState.Success -> result.text
+                is AiResponseState.Error -> assessment.offlineSummary
+                else -> ""
+            }
+            if (spoken.isNotBlank()) {
+                appendCopilotTurn(isUser = false, text = spoken)
+                speakAiResponseAndAutoListen(spoken, lang, expectFollowUp = true)
+            }
+        }
+    }
+
+    fun refreshAiShiftCoach(speakAloud: Boolean = false) {
+        val p = profile.value
+        val lang = RiderLanguage.fromCode(p.languageCode)
+        viewModelScope.launch {
+            _shiftCoachState.value = ShiftCoachUiState.Loading
+            val battery = telemetryProvider.readBatteryTelemetry()
+            _batteryTelemetry.value = battery
+            val home = LeavingHomeBriefingEngine.resolveHomePoint(p)
+            val weather = _weatherSnapshot.value ?: telemetryProvider.fetchLiveWeather(home.lat, home.lon).also {
+                _weatherSnapshot.value = it
+            }
+            val result = aiService.generateShiftCoachInsight(
+                earnings = todayEarnings.value,
+                profile = p,
+                battery = battery,
+                weather = weather,
+                vehicleHealth = vehicleHealth.value,
+                activeOrder = activeOrder.value,
+                language = lang
+            )
+            _shiftCoachState.value = result
+            if (speakAloud) {
+                val insight = when (result) {
+                    is ShiftCoachUiState.Success -> result.insight
+                    is ShiftCoachUiState.Error -> result.fallback
+                    else -> null
+                }
+                insight?.spokenCoaching?.takeIf { it.isNotBlank() }?.let { spoken ->
+                    speakAiResponseAndAutoListen(spoken, lang, expectFollowUp = true)
+                }
+            }
+        }
+    }
+
+    fun speakAiShiftCoach() {
+        val lang = RiderLanguage.fromCode(profile.value.languageCode)
+        val existing: AiShiftCoachInsight? = when (val current = _shiftCoachState.value) {
+            is ShiftCoachUiState.Success -> current.insight
+            is ShiftCoachUiState.Error -> current.fallback
+            else -> null
+        }
+        if (existing != null) {
+            speakAiResponseAndAutoListen(existing.spokenCoaching, lang, expectFollowUp = true)
+        } else {
+            refreshAiShiftCoach(speakAloud = true)
+        }
+    }
+
+    fun clearCopilotHistory() {
+        _copilotHistory.value = emptyList()
+        _aiState.value = AiResponseState.Idle
+    }
+
+    // -------------------------------------------------------------------------
+    // 7-Stage Ride Lifecycle, Multi-Order Queue, Shift Ledger & Support Tickets
+    // -------------------------------------------------------------------------
+
+    fun setOrderRankingStrategy(strategy: OrderRankingStrategy) {
+        _rankingStrategy.value = strategy
+    }
+
+    fun speakRideProfitBrief(explicitOrder: OrderRecordEntity? = activeOrder.value) {
+        val p = profile.value
+        val lang = RiderLanguage.fromCode(p.languageCode)
+        val order = explicitOrder ?: activeOrder.value
+        if (order == null) {
+            speakAiResponseAndAutoListen(
+                text = "No active delivery order right now. Open a connected app to listen for live offers.",
+                language = lang,
+                expectFollowUp = false
+            )
+            return
+        }
+        vibrateShort()
+        _briefSpokenOrderId.value = order.id
+        val warning = MultiOrderAndShiftLedger.evaluatePreAcceptFuelWarning(order.distanceKm, p)
+        val brief = RideLifecycleManager.buildLocalizedProfitBrief(order, p, lang, warning)
+        postBanner(brief, isAlert = warning.level == com.example.orderbrief.FuelWarningLevel.INSUFFICIENT_RANGE)
+        appendCopilotTurn(isUser = false, text = brief)
+        speakAiResponseAndAutoListen(brief, lang, expectFollowUp = true)
+    }
+
+    fun performPrimaryRideStageAction(onOpenConnectorTab: () -> Unit = {}) {
+        val snapshot = rideLifecycle.value
+        val order = snapshot.order
+        when (snapshot.stage) {
+            RideStage.LAUNCH_APP -> {
+                val selectedPkgs = profile.value.selectedPackagesCsv
+                    .split(",")
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                val firstPkg = selectedPkgs.firstOrNull()
+                if (firstPkg != null) {
+                    val label = RiderAppsCatalog.builtInApps.firstOrNull { it.packageName == firstPkg }?.name
+                        ?: firstPkg
+                    launchConnectedAppWithHud(firstPkg, label)
+                } else {
+                    onOpenConnectorTab()
+                }
+            }
+            RideStage.PROFIT_BRIEF -> speakRideProfitBrief(order)
+            RideStage.ACCEPT_DECISION -> requestOrderActionConfirmation(RiderAppAction.ACCEPT, OrderStatus.ACCEPTED)
+            RideStage.HEAD_TO_PICKUP -> startNavigationForActiveOrder()
+            RideStage.PICKUP_CONFIRM -> executeOrderActionConfirmed(RiderAppAction.PICKED_UP, OrderStatus.PICKED_UP, order)
+            RideStage.HEAD_TO_DROP -> startNavigationForActiveOrder()
+            RideStage.COMPLETE_AND_SAVE -> requestOrderActionConfirmation(RiderAppAction.DELIVERED, OrderStatus.DELIVERED)
+        }
+    }
+
+    fun sendStoreQuickMessage() {
+        val message = rideLifecycle.value.storeQuickMessage
+        prepareDirectChatConfirmation(
+            recipientLabel = "store",
+            message = message
+        )
+    }
+
+    fun sendCustomerQuickMessage() {
+        val message = rideLifecycle.value.customerQuickMessage
+        prepareDirectChatConfirmation(
+            recipientLabel = "customer",
+            message = message
+        )
+    }
+
+    private fun prepareDirectChatConfirmation(recipientLabel: String, message: String) {
+        val lang = RiderLanguage.fromCode(profile.value.languageCode)
+        vibrateShort()
+        _translationState.update {
+            it.copy(
+                lastRiderOriginal = message,
+                lastCustomerTranslated = message,
+                errorMessage = null
+            )
+        }
+        val prompt = "Send to $recipientLabel: $message. Say yes to send or no to cancel."
+        _pendingConfirmation.value = PendingVoiceConfirmation.SendChatConfirm(
+            translatedCustomerText = message,
+            spokenPrompt = prompt,
+            buttonLabel = "Send Message"
+        )
+        speakAiResponseAndAutoListen(prompt, lang, expectFollowUp = true)
+    }
+
+    fun logWrongFillOrLoss(
+        platformName: String,
+        reason: String,
+        amountInr: Double,
+        isWrongFill: Boolean
+    ) {
+        val cleanAmount = amountInr.coerceAtLeast(0.0)
+        val entry = ShiftLossEntry(
+            platformName = platformName.ifBlank { "Delivery App" },
+            reason = reason.ifBlank { if (isWrongFill) "Wrong fill" else "Shift deduction" },
+            amountInr = cleanAmount,
+            isWrongFill = isWrongFill
+        )
+        _shiftLossEntries.update { listOf(entry) + it }
+        postBanner("Logged ₹${cleanAmount.roundToInt()} loss on ${entry.platformName}.")
+    }
+
+    fun speakShiftLedgerReport() {
+        val lang = RiderLanguage.fromCode(profile.value.languageCode)
+        val summary = shiftLedger.value.buildSpokenSummary(lang)
+        postBanner(summary)
+        speakAiResponseAndAutoListen(summary, lang, expectFollowUp = false)
+    }
+
+    fun createSupportTicket(
+        platformName: String,
+        category: SupportTicketCategory,
+        lossAmountInr: Double,
+        note: String
+    ) {
+        val cleanLoss = lossAmountInr.coerceAtLeast(0.0)
+        val ticket = RiderSupportTicket(
+            platformName = platformName.ifBlank { "Delivery App" },
+            category = category,
+            lossAmountInr = cleanLoss,
+            note = note
+        )
+        _supportTickets.update { listOf(ticket) + it }
+        if (cleanLoss > 0.0 || category == SupportTicketCategory.WRONG_FILL) {
+            logWrongFillOrLoss(
+                platformName = ticket.platformName,
+                reason = category.label,
+                amountInr = cleanLoss,
+                isWrongFill = category == SupportTicketCategory.WRONG_FILL
+            )
+        }
+        postBanner("Support ticket #${ticket.id} created for ${ticket.platformName}.")
+    }
+
+    fun toggleSupportTicketStatus(ticketId: String) {
+        _supportTickets.update { existing ->
+            existing.map { t ->
+                if (t.id == ticketId) {
+                    val nextStatus = if (t.status == SupportTicketStatus.OPEN) {
+                        SupportTicketStatus.RESOLVED
+                    } else {
+                        SupportTicketStatus.OPEN
+                    }
+                    t.copy(status = nextStatus)
+                } else t
+            }
+        }
+    }
+
+    fun shareSupportTicket(context: Context, ticket: RiderSupportTicket) {
+        val report = ticket.buildShareableReport(profile.value.cityName)
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "Rider Support Ticket #${ticket.id} (${ticket.platformName})")
+            putExtra(Intent.EXTRA_TEXT, report)
+        }
+        runCatching {
+            context.startActivity(Intent.createChooser(shareIntent, "Share Rider Support Ticket"))
+        }.onFailure {
+            postBanner("Unable to open share sheet for ticket #${ticket.id}.", isAlert = true)
+        }
+    }
+
+    private fun appendCopilotTurn(isUser: Boolean, text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isBlank()) return
+        _copilotHistory.update { existing ->
+            (existing + CopilotChatTurn(isUser = isUser, text = trimmed)).takeLast(12)
+        }
+        if (firestoreRepo.currentUserIdOrNull() != null) {
+            viewModelScope.launch { firestoreRepo.appendChatTurn(isUser, trimmed) }
+        }
+    }
+
+    // =========================================================================
+    // Hands-Free Delivery App Launch, Live Orders Brief, Alternate Routes,
+    // 3-Stage Customer Milestones, Call Transfer, Audio Transcription & Cloud Close
+    // =========================================================================
+
+    fun setAiModelMode(mode: RiderAiModelMode) {
+        _aiModelMode.value = mode
+        postBanner("AI engine switched to ${mode.label} (${mode.badge}).")
+    }
+
+    fun openDeliveryAppByVoice(spokenAppQuery: String) {
+        val lang = RiderLanguage.fromCode(profile.value.languageCode)
+        val target = RideMilestoneEngine.resolveRequestedDeliveryApp(
+            spokenAppQuery = spokenAppQuery,
+            profile = profile.value,
+            installedApps = _installedApps.value
+        )
+        if (target == null) {
+            val msg = "I could not match '$spokenAppQuery' to a delivery app. Open the Apps tab to link it."
+            postBanner(msg, isAlert = true)
+            speakAiResponseAndAutoListen(msg, lang, expectFollowUp = false)
+            return
+        }
+        launchConnectedAppWithHud(target.packageName, target.displayName)
+        speakAiResponseAndAutoListen(
+            text = "Opening ${target.displayName} with Rider Bol floating HUD active.",
+            language = lang,
+            expectFollowUp = true
+        )
+    }
+
+    fun speakAvailableDeliveriesBriefing() {
+        val lang = RiderLanguage.fromCode(profile.value.languageCode)
+        vibrateShort()
+        val briefing = RideMilestoneEngine.buildAvailableDeliveriesBriefing(
+            allOrders = allOrders.value,
+            riderPosition = _riderPosition.value,
+            language = lang
+        )
+        _availableDeliveriesBriefing.value = briefing
+        postBanner(briefing.spokenBriefing)
+        appendCopilotTurn(isUser = false, text = briefing.spokenBriefing)
+        speakAiResponseAndAutoListen(briefing.spokenBriefing, lang, expectFollowUp = true)
+    }
+
+    fun applyHighPriceLowDistanceFilter() {
+        val lang = RiderLanguage.fromCode(profile.value.languageCode)
+        vibrateShort()
+        _rankingStrategy.value = OrderRankingStrategy.HIGH_PAY_SHORT_DIST
+        val activeQueue = allOrders.value.filter { order ->
+            val st = OrderStatus.fromName(order.status)
+            st == OrderStatus.INCOMING || st == OrderStatus.ACCEPTED || st == OrderStatus.PICKED_UP
+        }
+        val ranked = MultiOrderAndShiftLedger.rankOffers(activeQueue, OrderRankingStrategy.HIGH_PAY_SHORT_DIST, profile.value)
+        val top = ranked.firstOrNull()
+        val spoken = if (top != null) {
+            val o = top.order
+            "Filtered for high pay with low distance. Best pick is ${o.platformName} at ${o.restaurantName}: " +
+                "₹${o.netPayInr.roundToInt()} net for ${String.format("%.1f", o.distanceKm)} km " +
+                "(${top.netPerKmInr.roundToInt()} rupees per km, ${o.competingRidersCount} competing riders nearby). " +
+                "Say accept quickly before another rider grabs it!"
+        } else {
+            "High price and low distance filter is now active. As soon as live orders arrive, I will rank the highest paying shortest trip first."
+        }
+        postBanner(spoken)
+        appendCopilotTurn(isUser = false, text = spoken)
+        speakAiResponseAndAutoListen(spoken, lang, expectFollowUp = true)
+    }
+
+    fun suggestAlternateRoutes(speakAloud: Boolean = true) {
+        val lang = RiderLanguage.fromCode(profile.value.languageCode)
+        val p = profile.value
+        val order = activeOrder.value
+        val origin = _riderPosition.value.takeIf { it.isValid }
+            ?: LeavingHomeBriefingEngine.resolveHomePoint(p)
+        val destination = LeavingHomeBriefingEngine.resolveDropPoint(order)
+            ?: LeavingHomeBriefingEngine.resolveFirstPickupPoint(order, p)
+        viewModelScope.launch {
+            _isAlternateRoutesLoading.value = true
+            val options = withContext(Dispatchers.IO) {
+                osrmRouteProvider.fetchAlternateRoutes(
+                    waypoints = listOf(origin, destination)
+                )
+            }
+            _alternateRoutes.value = options
+            _isAlternateRoutesLoading.value = false
+            val best = options.firstOrNull { it.isRecommended } ?: options.firstOrNull()
+            if (best != null && speakAloud) {
+                val othersCount = (options.size - 1).coerceAtLeast(0)
+                val spoken = "Found ${options.size} routes. Recommended: ${best.label}, ${best.distanceKm} km, " +
+                    "about ${best.estimatedMinutes} minutes with ${best.trafficLevel} traffic. " +
+                    "${best.summaryNote} $othersCount other option${if (othersCount == 1) "" else "s"} ready in Route tab."
+                postBanner(spoken)
+                appendCopilotTurn(isUser = false, text = spoken)
+                speakAiResponseAndAutoListen(spoken, lang, expectFollowUp = true)
+            }
+        }
+    }
+
+    fun selectAlternateRouteAndNavigate(option: AlternateRouteOption) {
+        val p = profile.value
+        val order = activeOrder.value
+        val target = NavigationRouteHelper.resolveTarget(order, p)
+        val query = target?.destinationQuery ?: "${p.cityName} delivery route"
+        val launched = LiveNavigationHelper.launchTwoWheelerNavigation(
+            context = appContext,
+            destinationQuery = query,
+            vehicleMode = VehicleMode.fromName(p.vehicleMode)
+        )
+        if (launched) {
+            speakAndShow("Navigating via ${option.label} (${option.distanceKm} km, ${option.estimatedMinutes} min).")
+        } else {
+            postBanner("Selected ${option.label}: ${option.distanceKm} km, ${option.estimatedMinutes} min.")
+        }
+    }
+
+    fun triggerDeliveryMilestone(
+        stage: DeliveryMilestoneStage,
+        explicitOrder: OrderRecordEntity? = null
+    ) {
+        val lang = RiderLanguage.fromCode(profile.value.languageCode)
+        val order = explicitOrder ?: activeOrder.value
+        if (order == null) {
+            speakAndShow("No active delivery order right now to update the customer.")
+            return
+        }
+        vibrateShort()
+        val prompt = RideMilestoneEngine.buildMilestonePrompt(stage, order, lang)
+        _activeMilestonePrompt.value = prompt
+        postBanner(prompt.spokenQuestion)
+        appendCopilotTurn(isUser = false, text = prompt.spokenQuestion)
+        speakAiResponseAndAutoListen(prompt.spokenQuestion, lang, expectFollowUp = true)
+    }
+
+    fun approveActiveMilestoneMessage(customOverride: String? = null) {
+        val prompt = _activeMilestonePrompt.value ?: return
+        val finalMessage = customOverride?.trim()?.takeIf { it.isNotBlank() } ?: prompt.defaultCustomerMessage
+        _activeMilestonePrompt.value = null
+        if (finalMessage.isNotBlank()) {
+            dispatchConfirmedCustomerChat(finalMessage)
+        }
+    }
+
+    fun dismissMilestonePrompt() {
+        _activeMilestonePrompt.value = null
+    }
+
+    fun handleCustomerCallTransfer() {
+        val lang = RiderLanguage.fromCode(profile.value.languageCode)
+        val order = activeOrder.value
+        if (order == null) {
+            speakAndShow("No active customer call to transfer right now.")
+            return
+        }
+        vibrateShort()
+        val prompt = RideMilestoneEngine.buildMilestonePrompt(
+            stage = DeliveryMilestoneStage.CUSTOMER_CALL_HANDOFF,
+            order = order,
+            language = lang
+        )
+        _activeMilestonePrompt.value = prompt
+        postBanner(prompt.spokenQuestion)
+        appendCopilotTurn(isUser = false, text = prompt.spokenQuestion)
+        voiceEngine.speak(prompt.spokenQuestion, lang) {
+            triggerCustomerCallViaApp()
+        }
+    }
+
+    fun toggleAudioNoteRecording() {
+        val lang = RiderLanguage.fromCode(profile.value.languageCode)
+        if (!_isRecordingAudioNote.value) {
+            val started = audioRecorder.startRecording()
+            if (started.isSuccess) {
+                _isRecordingAudioNote.value = true
+                _audioTranscriptState.value = AiResponseState.Idle
+                vibrateShort()
+                postBanner("Recording audio note… tap Stop to transcribe with Gemini.")
+            } else {
+                _audioTranscriptState.value = AiResponseState.Error(
+                    started.exceptionOrNull()?.localizedMessage ?: "Could not start microphone recorder."
+                )
+            }
+        } else {
+            _isRecordingAudioNote.value = false
+            vibrateShort()
+            viewModelScope.launch {
+                _audioTranscriptState.value = AiResponseState.Loading
+                val bytesResult = withContext(Dispatchers.IO) { audioRecorder.stopAndReadBytes() }
+                bytesResult.fold(
+                    onSuccess = { bytes ->
+                        val translateForCust = _activeMilestonePrompt.value != null
+                        val result = aiService.transcribeAudioClip(
+                            audioBytes = bytes,
+                            language = lang,
+                            translateForCustomer = translateForCust
+                        )
+                        _audioTranscriptState.value = result
+                        if (result is AiResponseState.Success) {
+                            postBanner("Transcribed: ${result.text}")
+                            if (_activeMilestonePrompt.value != null) {
+                                _pendingConfirmation.value = PendingVoiceConfirmation.SendChatConfirm(
+                                    translatedCustomerText = result.text,
+                                    spokenPrompt = "Transcribed message: ${result.text}. Say yes to send to customer or no to cancel.",
+                                    buttonLabel = "Send Transcribed"
+                                )
+                                speakAiResponseAndAutoListen(
+                                    text = "Transcribed: ${result.text}. Say yes to send to customer or no to cancel.",
+                                    language = lang,
+                                    expectFollowUp = true
+                                )
+                            }
+                        }
+                    },
+                    onFailure = { err ->
+                        _audioTranscriptState.value = AiResponseState.Error(
+                            err.localizedMessage ?: "Recording failed. Try speaking for at least 1 second."
+                        )
+                    }
+                )
+            }
+        }
+    }
+
+    fun closeShiftAndSaveToCloud() {
+        val lang = RiderLanguage.fromCode(profile.value.languageCode)
+        val report = shiftLedger.value
+        vibrateShort()
+        val spoken = report.buildSpokenSummary(lang)
+        postBanner(spoken)
+        appendCopilotTurn(isUser = false, text = spoken)
+        speakAiResponseAndAutoListen(spoken, lang, expectFollowUp = false)
+
+        val breakdownSummary = report.perAppBreakdowns.joinToString(" | ") { app ->
+            "${app.platformName}: ${app.ordersCount} orders, ${String.format("%.1f", app.totalDistanceKm)} km, " +
+                "fuel ₹${app.totalFuelCostInr.roundToInt()}, net ₹${app.totalNetProfitInr.roundToInt()}"
+        }.ifBlank { "No completed deliveries logged yet" }
+
+        viewModelScope.launch {
+            _isSavingShiftToCloud.value = true
+            val result = firestoreRepo.saveClosedShiftReport(
+                report = report,
+                remainingFuelPercent = report.remainingFuelPercent,
+                remainingRangeKm = report.remainingRangeKm,
+                appBreakdownSummary = breakdownSummary
+            )
+            _isSavingShiftToCloud.value = false
+            result.fold(
+                onSuccess = {
+                    _lastCloudShiftSaveMessage.value =
+                        "Shift report saved to cloud (${report.deliveriesDone} orders · ₹${report.netAfterLossesInr.roundToInt()} net · ${report.remainingFuelPercent}% fuel left)."
+                },
+                onFailure = { err ->
+                    _lastCloudShiftSaveMessage.value =
+                        "Saved locally — cloud sync note: ${err.localizedMessage ?: "sign in with Google to back up"}."
+                }
+            )
+        }
+    }
+
+    /**
+     * Speaks an AI or co-pilot response and automatically activates the microphone
+     * immediately after TTS completes — zero manual tapping required.
+     */
+    private fun speakAiResponseAndAutoListen(
+        text: String,
+        language: RiderLanguage,
+        expectFollowUp: Boolean
+    ) {
+        if (text.isBlank()) return
+        if (_wisprOverlayState.value.visible && !_wisprOverlayState.value.isOnboardingSetup) {
+            _wisprOverlayState.update { it.copy(assistantPrompt = text) }
+        }
+        voiceEngine.speak(text, language) {
+            val overlay = _wisprOverlayState.value
+            if (overlay.visible && !overlay.isOnboardingSetup) {
+                listenInWisprLiveMode(language)
+                return@speak
+            }
+            val needsListen = expectFollowUp || _pendingConfirmation.value != null
+            if (!needsListen) return@speak
+
+            if (VoiceForegroundService.isRunning.value) {
+                VoiceForegroundService.armImmediateFollowUp(appContext)
+            } else {
+                val hasMic = ContextCompat.checkSelfPermission(
+                    appContext,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                if (hasMic) {
+                    voiceEngine.startListening(language) { spokenFollowUp ->
+                        handleSpokenCommand(spokenFollowUp)
+                    }
+                }
             }
         }
     }
@@ -1288,34 +2273,103 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
         )
     }
 
-    fun translateRiderMessageToCustomer(riderMessage: String) {
+    fun setCustomerLanguage(language: RiderLanguage) {
+        _customerLanguage.value = language
+    }
+
+    /**
+     * Live Two-Way Voice Interpreter Step 1:
+     * Listens to what a customer says in another language, translates it into the
+     * delivery rider's chosen language, and speaks it aloud to the rider.
+     */
+    fun listenToCustomerAndTranslateToRider() {
+        val custLang = _customerLanguage.value
+        val riderLang = RiderLanguage.fromCode(profile.value.languageCode)
+        vibrateShort()
+        _isCustomerVoiceListening.value = true
+        _isRiderReplyVoiceListening.value = false
+        postBanner("Listening to customer (${custLang.nativeName}) — will translate to ${riderLang.nativeName}…")
+        FloatingCopilotOverlayService.updateStatus(
+            context = appContext,
+            statusLine = "Listening customer (${custLang.nativeName})…"
+        )
+        voiceEngine.startListening(custLang) { spokenCustomer ->
+            _isCustomerVoiceListening.value = false
+            if (spokenCustomer.isNotBlank()) {
+                translateCustomerReplyAloud(spokenCustomer)
+            } else {
+                postBanner("Could not hear customer clearly. Tap Listen Customer to try again.")
+            }
+        }
+    }
+
+    /**
+     * Live Two-Way Voice Interpreter Step 2:
+     * Listens to the delivery rider in their own language, translates their answer into
+     * the customer's chosen language, and speaks it aloud in the customer's language!
+     */
+    fun listenToRiderAndTranslateToCustomer() {
+        val riderLang = RiderLanguage.fromCode(profile.value.languageCode)
+        val custLang = _customerLanguage.value
+        vibrateShort()
+        _isRiderReplyVoiceListening.value = true
+        _isCustomerVoiceListening.value = false
+        postBanner("Speak your answer in ${riderLang.nativeName} — will speak to customer in ${custLang.nativeName}…")
+        voiceEngine.startListening(riderLang) { spokenRider ->
+            _isRiderReplyVoiceListening.value = false
+            if (spokenRider.isNotBlank()) {
+                translateRiderMessageToCustomer(spokenRider, speakAloudInCustomerLanguage = true)
+            } else {
+                postBanner("Could not hear your reply. Tap Speak Reply to try again.")
+            }
+        }
+    }
+
+    fun translateRiderMessageToCustomer(
+        riderMessage: String,
+        speakAloudInCustomerLanguage: Boolean = false
+    ) {
         if (riderMessage.isBlank()) return
-        val lang = RiderLanguage.fromCode(profile.value.languageCode)
+        val riderLang = RiderLanguage.fromCode(profile.value.languageCode)
+        val custLang = _customerLanguage.value
         viewModelScope.launch {
             _translationState.update {
                 it.copy(lastRiderOriginal = riderMessage, isTranslating = true, errorMessage = null)
             }
-            when (val result = aiService.translateRiderMessageForCustomer(riderMessage, lang)) {
+            val result = aiService.translateRiderMessageForCustomer(
+                riderText = riderMessage,
+                riderLanguage = riderLang,
+                targetCustomerLanguage = "${custLang.englishName} (${custLang.nativeName})"
+            )
+            when (result) {
                 is AiResponseState.Success -> {
                     _translationState.update {
                         it.copy(lastCustomerTranslated = result.text, isTranslating = false)
                     }
-                    // Read back translated message and ask confirmation before sending!
-                    val prompt = "Translated message: ${result.text}. Say yes to send to customer, or no to cancel."
-                    _pendingConfirmation.value = PendingVoiceConfirmation.SendChatConfirm(
-                        translatedCustomerText = result.text,
-                        spokenPrompt = prompt,
-                        buttonLabel = "Send to Customer"
-                    )
-                    voiceEngine.speak(prompt, lang)
+                    if (speakAloudInCustomerLanguage) {
+                        postBanner("Speaking reply in ${custLang.englishName}: ${result.text}")
+                        voiceEngine.speak(result.text, custLang)
+                    } else {
+                        val prompt = "Translated to ${custLang.englishName}: ${result.text}. Say yes to send to customer, or no to cancel."
+                        _pendingConfirmation.value = PendingVoiceConfirmation.SendChatConfirm(
+                            translatedCustomerText = result.text,
+                            spokenPrompt = prompt,
+                            buttonLabel = "Send to Customer"
+                        )
+                        voiceEngine.speak(prompt, riderLang)
+                    }
                 }
                 is AiResponseState.Error -> {
+                    val fallback = result.offlineFallbackText.orEmpty()
                     _translationState.update {
                         it.copy(
-                            lastCustomerTranslated = result.offlineFallbackText.orEmpty(),
+                            lastCustomerTranslated = fallback,
                             isTranslating = false,
                             errorMessage = result.message
                         )
+                    }
+                    if (speakAloudInCustomerLanguage && fallback.isNotBlank()) {
+                        voiceEngine.speak(fallback, custLang)
                     }
                 }
                 else -> Unit
@@ -1325,7 +2379,8 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
 
     fun translateCustomerReplyAloud(customerMessage: String) {
         if (customerMessage.isBlank()) return
-        val lang = RiderLanguage.fromCode(profile.value.languageCode)
+        val riderLang = RiderLanguage.fromCode(profile.value.languageCode)
+        val custLang = _customerLanguage.value
         val eta = activeOrder.value?.estimatedMinutes ?: 10
         _lastClassifiedChat.value = CustomerMessageClassifier.classify(customerMessage, eta)
         activeOrder.value?.let { order ->
@@ -1335,12 +2390,18 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
             _translationState.update {
                 it.copy(lastCustomerOriginal = customerMessage, isTranslating = true, errorMessage = null)
             }
-            when (val result = aiService.translateCustomerReplyForRider(customerMessage, lang)) {
+            val result = aiService.translateCustomerReplyForRider(
+                customerMessage = customerMessage,
+                riderLanguage = riderLang,
+                customerLanguageHint = custLang.englishName
+            )
+            when (result) {
                 is AiResponseState.Success -> {
                     _translationState.update {
                         it.copy(lastRiderTranslatedBack = result.text, isTranslating = false)
                     }
-                    voiceEngine.speak(result.text, lang)
+                    postBanner("Customer (${riderLang.nativeName}): ${result.text}")
+                    voiceEngine.speak(result.text, riderLang)
                 }
                 is AiResponseState.Error -> {
                     val fallback = result.offlineFallbackText ?: customerMessage
@@ -1351,9 +2412,60 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
                             errorMessage = result.message
                         )
                     }
-                    voiceEngine.speak(fallback, lang)
+                    voiceEngine.speak(fallback, riderLang)
                 }
                 else -> Unit
+            }
+        }
+    }
+
+    /**
+     * Real-time "What's today's things?" analyzer: gathers live battery, Open-Meteo weather,
+     * real Room earnings, vehicle health, connected apps, and active order, then analyzes
+     * and speaks the full answer strictly in the rider's chosen language.
+     */
+    fun analyzeTodayForRider() {
+        val p = profile.value
+        val lang = RiderLanguage.fromCode(p.languageCode)
+        vibrateShort()
+        viewModelScope.launch {
+            _aiState.value = AiResponseState.Loading
+            val battery = telemetryProvider.readBatteryTelemetry()
+            _batteryTelemetry.value = battery
+
+            val home = LeavingHomeBriefingEngine.resolveHomePoint(p)
+            val weather = _weatherSnapshot.value ?: telemetryProvider.fetchLiveWeather(home.lat, home.lon).also {
+                _weatherSnapshot.value = it
+            }
+
+            val selectedPkgs = RiderRepository.parseSelectedPackages(p.selectedPackagesCsv)
+            val customApps = RiderRepository.parseCustomApps(p.customAppsSerialized)
+            val connectedNames = selectedPkgs.map { RiderAppsCatalog.labelForPackage(it, customApps) }
+
+            val result = aiService.generateTodayAnalysis(
+                earnings = todayEarnings.value,
+                profile = p,
+                battery = battery,
+                weather = weather,
+                vehicleHealth = vehicleHealth.value,
+                activeOrder = activeOrder.value,
+                connectedAppNames = connectedNames,
+                language = lang
+            )
+            _aiState.value = result
+            val spokenText = when (result) {
+                is AiResponseState.Success -> result.text
+                is AiResponseState.Error -> result.offlineFallbackText.orEmpty()
+                else -> ""
+            }
+            if (spokenText.isNotBlank()) {
+                appendCopilotTurn(isUser = false, text = spokenText)
+                postBanner("Today's Analysis (${lang.nativeName}): $spokenText")
+                FloatingCopilotOverlayService.updateStatus(
+                    context = appContext,
+                    statusLine = spokenText.take(64)
+                )
+                speakAiResponseAndAutoListen(spokenText, lang, expectFollowUp = true)
             }
         }
     }
@@ -1368,7 +2480,7 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
             spokenPrompt = prompt,
             buttonLabel = "Send Reply"
         )
-        voiceEngine.speak(prompt, lang)
+        speakAiResponseAndAutoListen(prompt, lang, expectFollowUp = true)
     }
 
     fun requestEndOfDaySummary(speakAloud: Boolean = true) {
@@ -1378,10 +2490,14 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
             val result = aiService.generateEndOfDaySummary(todayEarnings.value, profile.value, lang)
             _eodAiState.value = result
             if (speakAloud) {
-                when (result) {
-                    is AiResponseState.Success -> voiceEngine.speak(result.text, lang)
-                    is AiResponseState.Error -> result.offlineFallbackText?.let { voiceEngine.speak(it, lang) }
-                    else -> Unit
+                val spoken = when (result) {
+                    is AiResponseState.Success -> result.text
+                    is AiResponseState.Error -> result.offlineFallbackText.orEmpty()
+                    else -> ""
+                }
+                if (spoken.isNotBlank()) {
+                    appendCopilotTurn(isUser = false, text = spoken)
+                    speakAiResponseAndAutoListen(spoken, lang, expectFollowUp = true)
                 }
             }
         }
@@ -1522,7 +2638,7 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
             }
             VoiceSetupStep.ASK_ASSISTANT_NAME -> {
                 val city = current.capturedCity.ifBlank { "Bengaluru" }
-                val prompt = "Great, $city! What name would you like to call me? For example Diya, Kavya, or Rider Bol."
+                val prompt = "Great, $city! Your assistant name is Rider Bol. Say keep it, or say any custom name you want."
                 _wisprOverlayState.update { it.copy(assistantPrompt = prompt) }
                 voiceEngine.speak(prompt, language) {
                     listenForVoiceSetupAnswer(language)
@@ -1532,7 +2648,7 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
                 val finalName = current.capturedName.trim().ifBlank { profile.value.name.ifBlank { "Rider" } }
                 val spokenCity = current.capturedCity.trim().ifBlank { "Bengaluru" }
                 val matchedCity = IndianCityFuelTable.findByCityName(spokenCity)
-                val finalWakeName = current.capturedAssistantName.trim().ifBlank { "Diya" }
+                val finalWakeName = current.capturedAssistantName.trim().ifBlank { WakeWordMatcher.DEFAULT_WAKE_NAME }
                 viewModelScope.launch {
                     val p = profile.value
                     val fuelType = FuelType.fromName(p.fuelType)
@@ -1548,7 +2664,7 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
                         )
                     )
                     _cityDetectionNote.value = "Voice Setup (${matchedCity.city}) • approx. ${IndianCityFuelTable.APPROXIMATE_PRICE_AS_OF}"
-                    val donePrompt = "All set $finalName! Say Hey $finalWakeName anytime while riding."
+                    val donePrompt = "All set $finalName! Say $finalWakeName anytime while riding."
                     _wisprOverlayState.update {
                         it.copy(
                             assistantPrompt = donePrompt,
@@ -1637,13 +2753,17 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
                 askCurrentVoiceSetupStep(language)
             }
             VoiceSetupStep.ASK_ASSISTANT_NAME -> {
-                val extractedWake = cleaned
-                    .replace(Regex("(?i)^(call you|your name is|name is|hey|ok|okay)\\s+"), "")
-                    .trim()
-                    .split(Regex("\\s+"))
-                    .take(2)
-                    .joinToString(" ") { part -> part.replaceFirstChar { it.uppercase() } }
-                    .ifBlank { "Diya" }
+                val extractedWake = if (lower.contains("keep") || lower.contains("default") || lower.contains("same") || lower.contains("rider bol")) {
+                    WakeWordMatcher.DEFAULT_WAKE_NAME
+                } else {
+                    cleaned
+                        .replace(Regex("(?i)^(call you|your name is|name is|hey|ok|okay)\\s+"), "")
+                        .trim()
+                        .split(Regex("\\s+"))
+                        .take(2)
+                        .joinToString(" ") { part -> part.replaceFirstChar { it.uppercase() } }
+                        .ifBlank { WakeWordMatcher.DEFAULT_WAKE_NAME }
+                }
                 _wisprOverlayState.update {
                     it.copy(
                         capturedAssistantName = extractedWake,
@@ -1662,21 +2782,48 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
         vibrateShort()
         val p = profile.value
         val lang = RiderLanguage.fromCode(p.languageCode)
-        val wakeName = p.assistantName.ifBlank { "Diya" }
+        val wakeName = p.assistantName.ifBlank { WakeWordMatcher.DEFAULT_WAKE_NAME }
         _wisprOverlayState.value = WisprVoiceOverlayState(
             visible = true,
             isOnboardingSetup = false,
             assistantPrompt = "$wakeName is listening…"
         )
-        voiceEngine.speak("Yes, I'm listening.", lang) {
+        voiceEngine.speak("Yes, listening.", lang) {
             listenInWisprLiveMode(lang)
         }
     }
 
-    private fun listenInWisprLiveMode(language: RiderLanguage) {
+    private fun listenInWisprLiveMode(language: RiderLanguage, retryAttempt: Int = 0) {
         val state = _wisprOverlayState.value
         if (!state.visible || state.isOnboardingSetup) return
-        voiceEngine.startListening(language) { spoken ->
+        voiceEngine.startListening(
+            language = language,
+            onErrorCallback = { errorCode ->
+                if (_wisprOverlayState.value.visible && !_wisprOverlayState.value.isOnboardingSetup) {
+                    val isRetryable = errorCode == android.speech.SpeechRecognizer.ERROR_NO_MATCH ||
+                        errorCode == android.speech.SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
+                        errorCode == android.speech.SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                    if (isRetryable && retryAttempt < 1) {
+                        _wisprOverlayState.update {
+                            it.copy(assistantPrompt = "Listening again in ${language.nativeName}…")
+                        }
+                        viewModelScope.launch {
+                            delay(280L)
+                            if (_wisprOverlayState.value.visible &&
+                                !_wisprOverlayState.value.isOnboardingSetup &&
+                                voiceState.value == VoiceState.IDLE
+                            ) {
+                                listenInWisprLiveMode(language, retryAttempt = retryAttempt + 1)
+                            }
+                        }
+                    } else {
+                        _wisprOverlayState.update {
+                            it.copy(assistantPrompt = "Didn't catch that — tap the mic or speak again")
+                        }
+                    }
+                }
+            }
+        ) { spoken ->
             val trimmed = spoken.trim()
             val lower = trimmed.lowercase()
             if (lower in listOf("done", "close", "stop", "exit", "cancel", "back", "bye")) {
@@ -1687,7 +2834,7 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
                 _wisprOverlayState.update { it.copy(assistantPrompt = "Heard: \"$trimmed\"") }
                 handleSpokenCommand(trimmed)
             } else {
-                _wisprOverlayState.update { it.copy(assistantPrompt = "Tap the orb or speak again") }
+                _wisprOverlayState.update { it.copy(assistantPrompt = "Tap the mic or speak again") }
             }
         }
     }
@@ -1738,6 +2885,8 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
     override fun onCleared() {
         super.onCleared()
         undoTimerJob?.cancel()
+        cloudShiftReportsJob?.cancel()
+        audioRecorder.cleanup()
         voiceEngine.release()
     }
 }

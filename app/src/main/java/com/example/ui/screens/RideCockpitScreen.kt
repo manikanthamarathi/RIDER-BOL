@@ -7,15 +7,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -44,27 +35,25 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.DirectionsBike
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.DirectionsBike
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Headset
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LocalDining
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Route
-import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.ShoppingBag
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Translate
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -73,6 +62,8 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -80,9 +71,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -90,11 +82,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -109,10 +96,20 @@ import com.example.copilot.SituationSeverity
 import com.example.core.CompetitionAssessment
 import com.example.core.CompetitionVerdict
 import com.example.core.NavigationRouteHelper
+import com.example.core.RiderAppsCatalog
 import com.example.core.RiderLanguage
+import com.example.core.VehicleEconomics
+import com.example.data.DailyEarningsSummary
 import com.example.data.OrderRecordEntity
 import com.example.data.OrderStatus
 import com.example.data.RiderProfileEntity
+import com.example.data.RiderRepository
+import com.example.orderbrief.AvailableDeliveriesBriefing
+import com.example.orderbrief.DeliveryMilestoneStage
+import com.example.orderbrief.MilestonePermissionPrompt
+import com.example.orderbrief.OrderRankingStrategy
+import com.example.orderbrief.RankedOrderOffer
+import com.example.orderbrief.RideLifecycleSnapshot
 import com.example.ui.AutoAcceptUndoWindow
 import com.example.ui.CockpitBannerMessage
 import com.example.ui.ConnectorPermissionState
@@ -120,23 +117,33 @@ import com.example.ui.PendingVoiceConfirmation
 import com.example.ui.TranslationExchangeState
 import com.example.ui.VoiceCommandFeedback
 import com.example.ui.VoiceControlMode
+import com.example.ui.components.AiShiftCoachCard
 import com.example.ui.components.AnimatedHudGaugeBar
 import com.example.ui.components.AnimatedHudNumber
+import com.example.ui.components.BlinkitDutyToggleBar
 import com.example.ui.components.ConnectedAppsSyncBar
+import com.example.ui.components.DeliveryAppIconBadge
+import com.example.ui.components.DeliveryMilestoneAssistantCard
 import com.example.ui.components.HudSectionHeader
 import com.example.ui.components.HudStatusPill
 import com.example.ui.components.HudStepTracker
+import com.example.ui.components.MultiOrderQueueCard
+import com.example.ui.components.RideLifecycleCard
 import com.example.ui.components.StaggeredHudReveal
 import com.example.ui.components.VoiceControlModuleCard
 import com.example.voice.AiResponseState
 import com.example.voice.ContinuousVoiceMode
+import com.example.voice.CopilotChatTurn
 import com.example.voice.IntentPhraseBank
+import com.example.voice.RiderAiModelMode
+import com.example.voice.ShiftCoachUiState
 import com.example.voice.VoiceState
 import kotlin.math.roundToInt
 
 @Composable
 fun RideCockpitScreen(
     profile: RiderProfileEntity,
+    todayEarnings: DailyEarningsSummary = DailyEarningsSummary(0, 0, 0.0, 0.0, 0.0, 0.0, 0),
     activeOrder: OrderRecordEntity?,
     competitionAssessment: CompetitionAssessment?,
     situationPlan: RiderSituationPlan,
@@ -151,19 +158,30 @@ fun RideCockpitScreen(
     lastVoiceCommand: VoiceCommandFeedback?,
     voicePhraseBank: IntentPhraseBank?,
     isVoiceForegroundActive: Boolean,
+    activeDeliveryAppLabel: String?,
+    activeDeliveryAppPackage: String? = null,
     pendingConfirmation: PendingVoiceConfirmation?,
     autoAcceptUndo: AutoAcceptUndoWindow?,
     aiState: AiResponseState,
+    shiftCoachState: ShiftCoachUiState = ShiftCoachUiState.Idle,
+    copilotHistory: List<CopilotChatTurn> = emptyList(),
     translationState: TranslationExchangeState,
+    customerLanguage: RiderLanguage,
+    isCustomerVoiceListening: Boolean,
+    isRiderReplyVoiceListening: Boolean,
     connectorState: ConnectorPermissionState,
     banner: CockpitBannerMessage?,
+    onEnsureAutoMicStarted: () -> Unit,
+    onAnalyzeToday: () -> Unit,
+    onRefreshAiShiftCoach: () -> Unit = {},
+    onSpeakAiShiftCoach: () -> Unit = {},
+    onClearCopilotHistory: () -> Unit = {},
     onToggleListening: () -> Unit,
     onStartAiSupportVoice: () -> Unit,
     onStartNavigation: () -> Unit,
     onStopSpeaking: () -> Unit,
     onToggleForegroundService: (Boolean) -> Unit,
     onUpdateAssistantWake: (String, Boolean) -> Unit,
-    onLoadSampleOrder: () -> Unit,
     onRequestConfirmedOrderAction: (RiderAppAction, OrderStatus) -> Unit,
     onDirectPickedUpAction: () -> Unit,
     onConfirmPendingVoice: () -> Unit,
@@ -174,23 +192,59 @@ fun RideCockpitScreen(
     onAskQuestion: (String) -> Unit,
     onQuickReply: (String) -> Unit,
     onCallCustomer: () -> Unit,
+    onSelectCustomerLanguage: (RiderLanguage) -> Unit,
+    onListenCustomerVoice: () -> Unit,
+    onListenRiderReplyVoice: () -> Unit,
     onTranslateToCustomer: (String) -> Unit,
     onTranslateFromCustomer: (String) -> Unit,
     onSendSuggestedChatReply: () -> Unit,
     onOpenConnectorTab: () -> Unit,
+    onLaunchConnectedApp: (packageName: String, appLabel: String) -> Unit = { _, _ -> },
     onOpenWisprOverlay: () -> Unit,
     onTriggerSos: () -> Unit,
-    onDismissBanner: () -> Unit
+    onDismissBanner: () -> Unit,
+    rideLifecycle: RideLifecycleSnapshot? = null,
+    rankedOffers: List<RankedOrderOffer> = emptyList(),
+    selectedRankingStrategy: OrderRankingStrategy = OrderRankingStrategy.BEST_PROFIT,
+    onPrimaryRideStageAction: () -> Unit = {},
+    onSpeakRideProfitBrief: () -> Unit = {},
+    onMessageStore: () -> Unit = {},
+    onMessageCustomer: () -> Unit = {},
+    onSelectRankingStrategy: (OrderRankingStrategy) -> Unit = {},
+    onNavigateOrder: (OrderRecordEntity) -> Unit = {},
+    onSelectOrderBrief: (OrderRecordEntity) -> Unit = {},
+    activeMilestonePrompt: MilestonePermissionPrompt? = null,
+    availableDeliveriesBriefing: AvailableDeliveriesBriefing? = null,
+    isRecordingAudioNote: Boolean = false,
+    audioTranscriptState: AiResponseState = AiResponseState.Idle,
+    aiModelMode: RiderAiModelMode = RiderAiModelMode.STANDARD_GROUNDED,
+    onSelectAiModelMode: (RiderAiModelMode) -> Unit = {},
+    onTriggerMilestone: (DeliveryMilestoneStage) -> Unit = {},
+    onApproveMilestoneMessage: (String?) -> Unit = {},
+    onDismissMilestonePrompt: () -> Unit = {},
+    onTransferCustomerCall: () -> Unit = {},
+    onTellAvailableDeliveries: () -> Unit = {},
+    onToggleAudioRecordForMessage: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val language = RiderLanguage.fromCode(profile.languageCode)
+    val wakeDisplayName = profile.assistantName.trim().ifBlank { "Rider Bol" }
     var questionInput by remember { mutableStateOf("") }
     var riderChatInput by remember { mutableStateOf("") }
     var customerReplyInput by remember(activeOrder?.id, activeOrder?.customerLastMessage) {
         mutableStateOf(activeOrder?.customerLastMessage.orEmpty())
     }
 
-    var pendingMicMode by remember { mutableStateOf(VoiceControlMode.GENERAL) }
+    // Automatically arm continuous wake-word listening when microphone permission is granted
+    LaunchedEffect(profile.wakeWordEnabled) {
+        if (profile.wakeWordEnabled &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) {
+            onEnsureAutoMicStarted()
+        }
+    }
+
+    var pendingMicAction by remember { mutableStateOf<() -> Unit>({}) }
     val navigationTarget = remember(activeOrder, profile.cityName, profile.vehicleMode) {
         NavigationRouteHelper.resolveTarget(activeOrder, profile)
     }
@@ -199,7 +253,7 @@ fun RideCockpitScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            if (pendingMicMode == VoiceControlMode.AI_SUPPORT) onStartAiSupportVoice() else onToggleListening()
+            pendingMicAction()
         }
     }
 
@@ -211,35 +265,23 @@ fun RideCockpitScreen(
         if (micGranted) onToggleForegroundService(true)
     }
 
-    val wisprMicPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) onOpenWisprOverlay()
-    }
-
-    fun requestMicAndOpenWispr() {
+    fun withMicPermission(action: () -> Unit) {
         val granted = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
         if (granted) {
-            onOpenWisprOverlay()
+            action()
         } else {
-            wisprMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        }
-    }
-
-    fun requestMicAndListen(mode: VoiceControlMode = VoiceControlMode.GENERAL) {
-        val granted = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-        if (granted) {
-            if (mode == VoiceControlMode.AI_SUPPORT) onStartAiSupportVoice() else onToggleListening()
-        } else {
-            pendingMicMode = mode
+            pendingMicAction = action
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
+    }
+
+    fun requestMicAndOpenWispr() = withMicPermission { onOpenWisprOverlay() }
+
+    fun requestMicAndListen(mode: VoiceControlMode = VoiceControlMode.GENERAL) = withMicPermission {
+        if (mode == VoiceControlMode.AI_SUPPORT) onStartAiSupportVoice() else onToggleListening()
     }
 
     fun toggleForegroundHandsFree(enable: Boolean) {
@@ -269,7 +311,7 @@ fun RideCockpitScreen(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Clean HUD Top Bar
+        // 1. Clean Partner Greeting Header + SOS
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -281,16 +323,17 @@ fun RideCockpitScreen(
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Text(
-                        text = "Hi ${profile.name.ifBlank { "Rider" }}",
+                        text = "Hi ${profile.name.ifBlank { "Partner" }}",
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "${language.nativeName} • ${profile.cityName}",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary,
+                        text = "${profile.cityName} · ${language.nativeName}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -300,17 +343,55 @@ fun RideCockpitScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    FilledTonalButton(
-                        onClick = onLoadSampleOrder,
-                        contentPadding = PaddingValues(horizontal = 14.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .heightIn(min = 56.dp)
-                            .testTag("load_sample_order_button")
-                    ) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Test Order", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                    val selectedPackages = remember(profile.selectedPackagesCsv) {
+                        RiderRepository.parseSelectedPackages(profile.selectedPackagesCsv)
+                    }
+                    val customApps = remember(profile.customAppsSerialized) {
+                        RiderRepository.parseCustomApps(profile.customAppsSerialized)
+                    }
+                    val firstSelectedApp = remember(customApps, selectedPackages) {
+                        (customApps + RiderAppsCatalog.builtInApps)
+                            .firstOrNull { it.packageName.isNotBlank() && it.packageName in selectedPackages }
+                    }
+                    val headerAppLabel = activeDeliveryAppLabel?.takeIf { it.isNotBlank() } ?: firstSelectedApp?.name
+                    val headerAppPackage = activeDeliveryAppPackage?.takeIf { it.isNotBlank() } ?: firstSelectedApp?.packageName.orEmpty()
+
+                    if (!headerAppLabel.isNullOrBlank()) {
+                        Surface(
+                            onClick = {
+                                if (headerAppPackage.isNotBlank()) {
+                                    onLaunchConnectedApp(headerAppPackage, headerAppLabel)
+                                } else {
+                                    onOpenConnectorTab()
+                                }
+                            },
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("active_delivery_app_badge")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                DeliveryAppIconBadge(
+                                    appName = headerAppLabel,
+                                    packageName = headerAppPackage,
+                                    size = 24.dp
+                                )
+                                Text(
+                                    text = headerAppLabel,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
                     Button(
                         onClick = onTriggerSos,
@@ -321,7 +402,7 @@ fun RideCockpitScreen(
                             contentColor = MaterialTheme.colorScheme.onError
                         ),
                         modifier = Modifier
-                            .heightIn(min = 56.dp)
+                            .heightIn(min = 48.dp)
                             .testTag("sos_button")
                     ) {
                         Icon(Icons.Default.Warning, contentDescription = "Emergency SOS", modifier = Modifier.size(18.dp))
@@ -332,20 +413,127 @@ fun RideCockpitScreen(
             }
         }
 
-        // 1b. Connected Delivery Apps Live Sync Bar + Full-Screen Liquid Orb Quick Trigger
+        // 1a. Blinkit-Style Animated Online / Offline Hands-Free Duty Toggle Bar
+        item {
+            val dutySubtitle = when {
+                continuousVoiceMode == ContinuousVoiceMode.AWAITING_ACCEPT_DECLINE ->
+                    "Order waiting · Say \"Accept\" or \"Decline\""
+                continuousVoiceMode == ContinuousVoiceMode.AWAKE_LISTENING ->
+                    "Listening now in ${language.nativeName}…"
+                else -> "Just say \"$wakeDisplayName\" anytime"
+            }
+            BlinkitDutyToggleBar(
+                isOnline = isVoiceForegroundActive,
+                wakeName = wakeDisplayName,
+                activeStatusSubtitle = dutySubtitle,
+                onToggle = { toggleForegroundHandsFree(it) },
+                modifier = Modifier.testTag("foreground_voice_switch")
+            )
+        }
+
+        // 1b. Blinkit-Style 2-Card Today's Snapshot (Today's Earnings + Fuel Left)
+        item {
+            val fuelRangeKm = remember(profile.currentFuelPercent, profile.tankCapacityUnits, profile.mileageKmPerUnit) {
+                VehicleEconomics.calculateRemainingRangeKm(
+                    tankCapacityUnits = profile.tankCapacityUnits,
+                    currentFuelPercent = profile.currentFuelPercent,
+                    mileageKmPerUnit = profile.mileageKmPerUnit
+                ).roundToInt()
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    onClick = onAnalyzeToday,
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("home_today_earnings_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "Today's Earnings",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                        )
+                        AnimatedHudNumber(
+                            targetValue = todayEarnings.totalNetInr.roundToInt(),
+                            prefix = "₹",
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Text(
+                            text = "${todayEarnings.completedCount} delivered · Tap to hear",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Surface(
+                    onClick = onAnalyzeToday,
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("home_fuel_range_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "Fuel Range",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        AnimatedHudNumber(
+                            targetValue = fuelRangeKm,
+                            suffix = " km",
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "${profile.currentFuelPercent}% left · ${profile.cityName}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+
+        // 1c. Connected Delivery Apps Quick Launch Strip + Big Voice Screen Button
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 ConnectedAppsSyncBar(
                     profile = profile,
-                    connectorLive = connectorState.notificationListenerEnabled && connectorState.accessibilityEnabled,
-                    onOpenConnectorTab = onOpenConnectorTab
+                    connectorLive = connectorState.notificationListenerEnabled &&
+                        connectorState.accessibilityEnabled &&
+                        connectorState.overlayEnabled,
+                    onOpenConnectorTab = onOpenConnectorTab,
+                    onLaunchConnectedApp = onLaunchConnectedApp,
+                    activeAppPackage = activeDeliveryAppPackage
                 )
 
                 Surface(
                     onClick = { requestMicAndOpenWispr() },
                     shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 54.dp)
@@ -363,78 +551,45 @@ fun RideCockpitScreen(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(36.dp)
+                                    .size(38.dp)
                                     .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.primary),
+                                    .background(MaterialTheme.colorScheme.primaryContainer),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.AutoAwesome,
-                                    contentDescription = "Launch full-screen Wispr Voice Orb",
-                                    tint = MaterialTheme.colorScheme.onPrimary,
+                                    imageVector = Icons.Default.RecordVoiceOver,
+                                    contentDescription = "Open full-screen voice mode",
+                                    tint = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
                             Column {
                                 Text(
-                                    text = "Full-Screen ${profile.assistantName.ifBlank { "Diya" }} Live Orb",
+                                    text = "Big Voice Screen",
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "Zero-touch voice mode with auto-mic handoff",
+                                    text = "Easy hands-free screen while riding",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
                         HudStatusPill(
-                            text = "LIVE ORB",
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary,
-                            pulseDot = true
+                            text = "Open",
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
                         )
                     }
                 }
             }
         }
 
-        // 2. Priority Contextual Banners (Test Mode, 10s Auto-Accept Undo, Voice Confirmation, Toast)
+        // 2. Priority Contextual Banners (10s Auto-Accept Undo, Voice Confirmation, Status)
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                AnimatedVisibility(
-                    visible = activeOrder?.isSimulatedSample == true,
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically()
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.tertiaryContainer,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.6f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("test_mode_banner")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Science,
-                                contentDescription = "Test mode active",
-                                tint = MaterialTheme.colorScheme.tertiary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Text(
-                                text = "Test Mode — simulated order for trying voice briefs, confirmations, AI & translation safely.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onTertiaryContainer
-                            )
-                        }
-                    }
-                }
 
                 AnimatedVisibility(
                     visible = autoAcceptUndo != null,
@@ -695,10 +850,13 @@ fun RideCockpitScreen(
 
         // 3. Dedicated Hands-Free Voice Control Module
         item {
+            val isVoiceAiProcessing = aiState is AiResponseState.Loading ||
+                aiState is AiResponseState.Streaming ||
+                translationState.isTranslating
             StaggeredHudReveal(index = 0) {
                 VoiceControlModuleCard(
                     language = language,
-                    assistantName = profile.assistantName,
+                    assistantName = wakeDisplayName,
                     wakeWordEnabled = profile.wakeWordEnabled,
                     voiceState = voiceState,
                     continuousVoiceMode = continuousVoiceMode,
@@ -712,7 +870,9 @@ fun RideCockpitScreen(
                     hasActiveOrder = activeOrder != null,
                     phraseBank = voicePhraseBank,
                     isForegroundActive = isVoiceForegroundActive,
+                    isAiProcessing = isVoiceAiProcessing,
                     onMicClick = { requestMicAndListen(VoiceControlMode.GENERAL) },
+                    onTodayAnalysisClick = onAnalyzeToday,
                     onReadBriefClick = onReadBrief,
                     onStartNavigationClick = onStartNavigation,
                     onAiSupportMicClick = { requestMicAndListen(VoiceControlMode.AI_SUPPORT) },
@@ -723,18 +883,21 @@ fun RideCockpitScreen(
             }
         }
 
-        // 4. Active Order Brief Card (Smooth transition between Empty & Order)
+        // 4. Active Order Brief Card (Smooth transition between Ready & Live Order)
         item {
             StaggeredHudReveal(index = 1) {
                 AnimatedContent(
                     targetState = activeOrder,
-                    transitionSpec = { fadeIn(tween(240)) togetherWith fadeOut(tween(150)) },
+                    transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(140)) },
                     label = "active_order_transition"
                 ) { order ->
                     if (order == null) {
                         EmptyOrderCockpitCard(
+                            wakeName = wakeDisplayName,
                             connectorLive = connectorState.notificationListenerEnabled && connectorState.accessibilityEnabled,
-                            onLoadSampleOrder = onLoadSampleOrder
+                            overlayEnabled = connectorState.overlayEnabled,
+                            onAnalyzeToday = onAnalyzeToday,
+                            onOpenConnectorTab = onOpenConnectorTab
                         )
                     } else {
                         ActiveOrderBriefCard(
@@ -751,27 +914,95 @@ fun RideCockpitScreen(
             }
         }
 
-        // 5. Ask Rider Bol (Gemini AI + Offline Fallback)
+        // 4a. 7-Stage Hands-Free Ride Flow + 3-Milestone Customer Updates + Multi-Order Queue
+        if (rideLifecycle != null) {
+            item {
+                StaggeredHudReveal(index = 2) {
+                    RideLifecycleCard(
+                        snapshot = rideLifecycle,
+                        onPrimaryStageAction = onPrimaryRideStageAction,
+                        onSpeakProfitBrief = onSpeakRideProfitBrief,
+                        onNavigateTwoWheeler = onStartNavigation,
+                        onMessageStore = onMessageStore,
+                        onMessageCustomer = onMessageCustomer,
+                        onCallCustomer = onCallCustomer
+                    )
+                }
+            }
+        }
+
         item {
             StaggeredHudReveal(index = 2) {
+                DeliveryMilestoneAssistantCard(
+                    activePrompt = activeMilestonePrompt,
+                    availableBriefing = availableDeliveriesBriefing,
+                    isRecordingAudioNote = isRecordingAudioNote,
+                    audioTranscriptState = audioTranscriptState,
+                    hasActiveOrder = activeOrder != null,
+                    onTriggerMilestone = onTriggerMilestone,
+                    onApproveMilestoneMessage = onApproveMilestoneMessage,
+                    onDismissMilestonePrompt = onDismissMilestonePrompt,
+                    onCallCustomerAlert = onCallCustomer,
+                    onTransferCustomerCall = onTransferCustomerCall,
+                    onTellAvailableDeliveries = onTellAvailableDeliveries,
+                    onToggleAudioRecordForMessage = { withMicPermission { onToggleAudioRecordForMessage() } }
+                )
+            }
+        }
+
+        if (rankedOffers.isNotEmpty()) {
+            item {
+                StaggeredHudReveal(index = 2) {
+                    MultiOrderQueueCard(
+                        rankedOffers = rankedOffers,
+                        selectedStrategy = selectedRankingStrategy,
+                        onSelectStrategy = onSelectRankingStrategy,
+                        onNavigateOrder = onNavigateOrder,
+                        onSelectOrderBrief = onSelectOrderBrief
+                    )
+                }
+            }
+        }
+
+        // 4b. Structured AI Shift Coach Card (Gemini JSON Schema + Offline Fallback)
+        item {
+            StaggeredHudReveal(index = 2) {
+                AiShiftCoachCard(
+                    state = shiftCoachState,
+                    onRefresh = onRefreshAiShiftCoach,
+                    onSpeakAdvice = onSpeakAiShiftCoach
+                )
+            }
+        }
+
+        // 5. Ask Rider Bol (Multi-turn Gemini AI + Grounding/Lite Model Selector + Auto-Mic)
+        item {
+            StaggeredHudReveal(index = 3) {
                 GeminiOrderQaCard(
                     aiState = aiState,
+                    aiModelMode = aiModelMode,
+                    onSelectAiModelMode = onSelectAiModelMode,
+                    copilotHistory = copilotHistory,
                     questionInput = questionInput,
                     onQuestionChange = { questionInput = it },
                     onAsk = { q ->
                         onAskQuestion(q)
                         questionInput = ""
                     },
-                    onSpeakChip = { chipQuestion -> onAskQuestion(chipQuestion) }
+                    onSpeakChip = { chipQuestion -> onAskQuestion(chipQuestion) },
+                    onClearHistory = onClearCopilotHistory
                 )
             }
         }
 
-        // 6. Customer Contact & Two-Way Translation Card
+        // 6. Customer Contact & Live Two-Way Voice Interpreter Card
         item {
             StaggeredHudReveal(index = 3) {
                 CustomerContactAndTranslationCard(
                     language = language,
+                    customerLanguage = customerLanguage,
+                    isCustomerVoiceListening = isCustomerVoiceListening,
+                    isRiderReplyVoiceListening = isRiderReplyVoiceListening,
                     translationState = translationState,
                     riderChatInput = riderChatInput,
                     onRiderChatChange = { riderChatInput = it },
@@ -779,6 +1010,9 @@ fun RideCockpitScreen(
                     onCustomerReplyChange = { customerReplyInput = it },
                     onCallCustomer = onCallCustomer,
                     onQuickReply = onQuickReply,
+                    onSelectCustomerLanguage = onSelectCustomerLanguage,
+                    onListenCustomerVoice = { withMicPermission { onListenCustomerVoice() } },
+                    onListenRiderReplyVoice = { withMicPermission { onListenRiderReplyVoice() } },
                     onTranslateToCustomer = {
                         onTranslateToCustomer(riderChatInput)
                         riderChatInput = ""
@@ -794,57 +1028,80 @@ fun RideCockpitScreen(
 
 @Composable
 private fun EmptyOrderCockpitCard(
+    wakeName: String,
     connectorLive: Boolean,
-    onLoadSampleOrder: () -> Unit
+    overlayEnabled: Boolean,
+    onAnalyzeToday: () -> Unit,
+    onOpenConnectorTab: () -> Unit
 ) {
+    val allReady = connectorLive && overlayEnabled
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        shape = RoundedCornerShape(20.dp)
+        shape = RoundedCornerShape(18.dp)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(20.dp),
+                .padding(18.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(56.dp)
-                    .clip(RoundedCornerShape(16.dp))
+                    .size(52.dp)
+                    .clip(RoundedCornerShape(14.dp))
                     .background(MaterialTheme.colorScheme.primaryContainer),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = Icons.Default.DirectionsBike,
+                    imageVector = Icons.AutoMirrored.Filled.DirectionsBike,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(30.dp)
+                    modifier = Modifier.size(28.dp)
                 )
             }
             Text(
-                text = if (connectorLive) "Waiting for Live Delivery Alerts" else "Ready to Try Rider Bol?",
+                text = if (allReady) "Waiting for Next Order" else "Connect Your Delivery Apps",
                 style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
                 textAlign = TextAlign.Center
             )
             Text(
-                text = "Load a Test Order right now to hear a spoken net-pay brief, test voice confirmations, check the competition score, and try customer translation.",
+                text = if (allReady) {
+                    "Open any connected app above — Rider Bol will float cleanly on top and read new orders aloud."
+                } else {
+                    "Link Zomato, Swiggy, Blinkit, Zepto, or Rapido so Rider Bol reads orders and floats above them."
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
             )
             Button(
-                onClick = onLoadSampleOrder,
+                onClick = onAnalyzeToday,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(58.dp)
-                    .testTag("empty_load_sample_order_button")
+                    .height(52.dp)
+                    .testTag("analyze_today_primary_button")
             ) {
-                Icon(Icons.Default.PlayArrow, contentDescription = null)
+                Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Load Test Order & Hear Brief", style = MaterialTheme.typography.titleMedium)
+                Text("Hear Today's Summary", style = MaterialTheme.typography.titleMedium)
+            }
+            if (!allReady) {
+                OutlinedButton(
+                    onClick = onOpenConnectorTab,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("empty_connect_apps_button")
+                ) {
+                    Icon(Icons.Default.Layers, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Connect Delivery Apps")
+                }
             }
         }
     }
@@ -878,9 +1135,8 @@ private fun ActiveOrderBriefCard(
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
-        border = BorderStroke(1.5.dp, if (meetsRule) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary),
-        shape = RoundedCornerShape(22.dp),
-        modifier = Modifier.animateContentSize(spring(dampingRatio = 0.85f))
+        border = BorderStroke(1.5.dp, if (meetsRule) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
+        shape = RoundedCornerShape(20.dp)
     ) {
         Column(
             modifier = Modifier
@@ -1062,7 +1318,7 @@ private fun ActiveOrderBriefCard(
                         .height(56.dp)
                         .testTag("read_order_brief_button")
                 ) {
-                    Icon(Icons.Default.VolumeUp, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Speak Brief", maxLines = 1)
                 }
@@ -1160,7 +1416,7 @@ private fun ActiveOrderBriefCard(
                     }
                     else -> {
                         Text(
-                            text = "Order ${currentStatus.label}. Load another Test Order or await next alert.",
+                            text = "Order ${currentStatus.label}. Standing by for your next incoming delivery order.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,
@@ -1196,16 +1452,20 @@ private fun CompactMetricPill(label: String, value: String) {
 @Composable
 private fun GeminiOrderQaCard(
     aiState: AiResponseState,
+    aiModelMode: RiderAiModelMode,
+    onSelectAiModelMode: (RiderAiModelMode) -> Unit,
+    copilotHistory: List<CopilotChatTurn>,
     questionInput: String,
     onQuestionChange: (String) -> Unit,
     onAsk: (String) -> Unit,
-    onSpeakChip: (String) -> Unit
+    onSpeakChip: (String) -> Unit,
+    onClearHistory: () -> Unit
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        shape = RoundedCornerShape(20.dp),
-        modifier = Modifier.animateContentSize(spring(dampingRatio = 0.85f))
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        shape = RoundedCornerShape(20.dp)
     ) {
         Column(
             modifier = Modifier
@@ -1214,11 +1474,51 @@ private fun GeminiOrderQaCard(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             HudSectionHeader(
-                title = "Ask Rider Bol AI",
-                subtitle = "Zero customer PII sent • Works with offline fallback",
+                title = "Rider Bol AI Co-Pilot",
+                subtitle = "Answers aloud & opens mic automatically for follow-ups",
                 icon = Icons.Default.AutoAwesome,
-                accent = MaterialTheme.colorScheme.tertiary
+                accent = MaterialTheme.colorScheme.primary,
+                trailing = {
+                    if (copilotHistory.isNotEmpty()) {
+                        TextButton(
+                            onClick = onClearHistory,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("clear_copilot_history_button")
+                        ) {
+                            Text("Clear", style = MaterialTheme.typography.labelLarge)
+                        }
+                    } else {
+                        HudStatusPill(
+                            text = aiModelMode.badge,
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                }
             )
+
+            // AI Engine Mode Selector: Gemini 3.8 Flash + Google Search vs Gemini 3.5 Flash-Lite
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                RiderAiModelMode.entries.forEach { mode ->
+                    val selected = mode == aiModelMode
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onSelectAiModelMode(mode) },
+                        label = { Text("${mode.label} · ${mode.badge}", maxLines = 1) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primary,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("ai_model_mode_${mode.name.lowercase()}")
+                    )
+                }
+            }
 
             Row(
                 modifier = Modifier
@@ -1229,7 +1529,8 @@ private fun GeminiOrderQaCard(
                 listOf(
                     "Worth taking after fuel?",
                     "How is traffic & time?",
-                    "Accept or wait?"
+                    "Accept or wait?",
+                    "Best earning tip now?"
                 ).forEachIndexed { idx, prompt ->
                     AssistChip(
                         onClick = { onSpeakChip(prompt) },
@@ -1241,6 +1542,31 @@ private fun GeminiOrderQaCard(
                 }
             }
 
+            if (copilotHistory.size >= 2) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    copilotHistory.takeLast(2).forEach { turn ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (turn.isUser) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = (if (turn.isUser) "You: " else "Rider Bol: ") + turn.text,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
             AnimatedContent(
                 targetState = aiState,
                 transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(120)) },
@@ -1249,7 +1575,7 @@ private fun GeminiOrderQaCard(
                 when (state) {
                     AiResponseState.Idle -> {
                         Text(
-                            text = "Speak or tap a question above to hear concise spoken advice in your language.",
+                            text = "Speak or tap a question above to hear clear advice in your language — mic re-opens automatically after every reply.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1352,6 +1678,9 @@ private fun GeminiOrderQaCard(
 @Composable
 private fun CustomerContactAndTranslationCard(
     language: RiderLanguage,
+    customerLanguage: RiderLanguage,
+    isCustomerVoiceListening: Boolean,
+    isRiderReplyVoiceListening: Boolean,
     translationState: TranslationExchangeState,
     riderChatInput: String,
     onRiderChatChange: (String) -> Unit,
@@ -1359,14 +1688,19 @@ private fun CustomerContactAndTranslationCard(
     onCustomerReplyChange: (String) -> Unit,
     onCallCustomer: () -> Unit,
     onQuickReply: (String) -> Unit,
+    onSelectCustomerLanguage: (RiderLanguage) -> Unit,
+    onListenCustomerVoice: () -> Unit,
+    onListenRiderReplyVoice: () -> Unit,
     onTranslateToCustomer: () -> Unit,
     onTranslateFromCustomer: () -> Unit
 ) {
+    val riderShortLang = language.englishName.substringBefore(" ")
+    val customerShortLang = customerLanguage.englishName.substringBefore(" ")
+
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        shape = RoundedCornerShape(20.dp),
-        modifier = Modifier.animateContentSize(spring(dampingRatio = 0.85f))
+        shape = RoundedCornerShape(18.dp)
     ) {
         Column(
             modifier = Modifier
@@ -1375,16 +1709,16 @@ private fun CustomerContactAndTranslationCard(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             HudSectionHeader(
-                title = "Customer Contact & Chat",
-                subtitle = "Uses delivery app's Call & Chat buttons • Confirms before sending",
+                title = "Live Voice Interpreter & Chat",
+                subtitle = "Customer ($customerShortLang) ↔ Rider ($riderShortLang) · Speaks aloud both ways",
                 icon = Icons.Default.Translate,
-                accent = MaterialTheme.colorScheme.secondary,
+                accent = MaterialTheme.colorScheme.primary,
                 trailing = {
                     FilledTonalButton(
                         onClick = onCallCustomer,
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
-                            .heightIn(min = 56.dp)
+                            .heightIn(min = 48.dp)
                             .testTag("masked_call_customer_button")
                     ) {
                         Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -1393,6 +1727,178 @@ private fun CustomerContactAndTranslationCard(
                     }
                 }
             )
+
+            // Customer Language Picker
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "CUSTOMER'S LANGUAGE",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = FontWeight.Bold
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    RiderLanguage.entries.forEach { lang ->
+                        FilterChip(
+                            selected = lang == customerLanguage,
+                            onClick = { onSelectCustomerLanguage(lang) },
+                            label = {
+                                Text(
+                                    text = "${lang.nativeName} · ${lang.englishName.substringBefore(" ")}",
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("customer_lang_${lang.code}")
+                        )
+                    }
+                }
+            }
+
+            // Live Two-Way Voice Interpreter Buttons (Customer -> Rider & Rider -> Customer)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Button(
+                    onClick = onListenCustomerVoice,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isCustomerVoiceListening) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                        contentColor = if (isCustomerVoiceListening) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.onPrimary
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 58.dp)
+                        .testTag("listen_customer_voice_button")
+                ) {
+                    Icon(Icons.Default.Mic, contentDescription = "Listen to customer voice", modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Column {
+                        Text(
+                            text = if (isCustomerVoiceListening) "Listening…" else "Listen Customer",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "$customerShortLang → $riderShortLang",
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                FilledTonalButton(
+                    onClick = onListenRiderReplyVoice,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = if (isRiderReplyVoiceListening) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = if (isRiderReplyVoiceListening) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 58.dp)
+                        .testTag("speak_rider_reply_voice_button")
+                ) {
+                    Icon(Icons.Default.RecordVoiceOver, contentDescription = "Speak rider reply to customer", modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Column {
+                        Text(
+                            text = if (isRiderReplyVoiceListening) "Listening…" else "Speak Reply",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "$riderShortLang → $customerShortLang",
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = translationState.lastRiderTranslatedBack.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Customer said (in ${language.nativeName}):",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Text(
+                            text = translationState.lastRiderTranslatedBack,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = translationState.lastCustomerTranslated.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Your reply (in ${customerLanguage.nativeName}):",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = translationState.lastCustomerTranslated,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = translationState.isTranslating) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Text("Translating & speaking…", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+
+            AnimatedVisibility(visible = translationState.errorMessage != null) {
+                translationState.errorMessage?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
             Text(
                 text = "ONE-TAP QUICK REPLIES",
@@ -1410,9 +1916,9 @@ private fun CustomerContactAndTranslationCard(
                 language.quickReplies.forEach { phrase ->
                     FilledTonalButton(
                         onClick = { onQuickReply(phrase.id) },
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
-                            .heightIn(min = 56.dp)
+                            .heightIn(min = 48.dp)
                             .testTag("quick_reply_${phrase.id}")
                     ) {
                         Text("${phrase.riderLabel} · ${phrase.englishText}", style = MaterialTheme.typography.labelMedium)
@@ -1428,9 +1934,9 @@ private fun CustomerContactAndTranslationCard(
                 OutlinedTextField(
                     value = riderChatInput,
                     onValueChange = onRiderChatChange,
-                    label = { Text("Speak/type in ${language.nativeName} → Customer") },
+                    label = { Text("Type in ${language.nativeName} → $customerShortLang") },
                     singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .weight(1f)
                         .testTag("rider_translate_input")
@@ -1438,38 +1944,16 @@ private fun CustomerContactAndTranslationCard(
                 IconButton(
                     onClick = onTranslateToCustomer,
                     modifier = Modifier
-                        .size(56.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(MaterialTheme.colorScheme.secondary)
+                        .size(54.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.primary)
                         .testTag("translate_to_customer_button")
                 ) {
                     Icon(
                         imageVector = Icons.Default.Translate,
                         contentDescription = "Translate for customer",
-                        tint = MaterialTheme.colorScheme.onSecondary
+                        tint = MaterialTheme.colorScheme.onPrimary
                     )
-                }
-            }
-
-            AnimatedVisibility(visible = translationState.lastCustomerTranslated.isNotBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Text(
-                            text = "Translated for Customer (say \"Yes\" to send):",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer
-                        )
-                        Text(
-                            text = translationState.lastCustomerTranslated,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer
-                        )
-                    }
                 }
             }
 
@@ -1481,9 +1965,9 @@ private fun CustomerContactAndTranslationCard(
                 OutlinedTextField(
                     value = customerReplyInput,
                     onValueChange = onCustomerReplyChange,
-                    label = { Text("Customer reply → Read in ${language.nativeName}") },
+                    label = { Text("Paste customer text → Speak in ${language.nativeName}") },
                     singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .weight(1f)
                         .testTag("customer_reply_input")
@@ -1491,50 +1975,15 @@ private fun CustomerContactAndTranslationCard(
                 IconButton(
                     onClick = onTranslateFromCustomer,
                     modifier = Modifier
-                        .size(56.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(MaterialTheme.colorScheme.tertiary)
+                        .size(54.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                         .testTag("translate_from_customer_button")
                 ) {
                     Icon(
-                        imageVector = Icons.Default.VolumeUp,
+                        imageVector = Icons.AutoMirrored.Filled.VolumeUp,
                         contentDescription = "Translate customer message aloud",
-                        tint = MaterialTheme.colorScheme.onTertiary
-                    )
-                }
-            }
-
-            AnimatedVisibility(visible = translationState.lastRiderTranslatedBack.isNotBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.tertiaryContainer,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "${language.nativeName}: ${translationState.lastRiderTranslatedBack}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onTertiaryContainer,
-                        modifier = Modifier.padding(12.dp)
-                    )
-                }
-            }
-
-            AnimatedVisibility(visible = translationState.isTranslating) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    Text("Translating…", style = MaterialTheme.typography.bodySmall)
-                }
-            }
-
-            AnimatedVisibility(visible = translationState.errorMessage != null) {
-                translationState.errorMessage?.let { err ->
-                    Text(
-                        text = err,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
+                        tint = MaterialTheme.colorScheme.primary
                     )
                 }
             }

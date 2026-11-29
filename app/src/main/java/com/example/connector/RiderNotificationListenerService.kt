@@ -42,6 +42,9 @@ class RiderNotificationListenerService : NotificationListenerService() {
 
         if (title.isBlank() && body.isBlank()) return
 
+        // Capture Tier 1 Notification PendingIntents so voice "Haan"/"Nahi" can fire them without Accessibility
+        Tier1NotificationActionHelper.recordNotificationActions(packageName, notification.actions)
+
         serviceScope.launch {
             try {
                 val repo = RiderRepository(RiderDatabase.getInstance(applicationContext))
@@ -70,18 +73,27 @@ class RiderNotificationListenerService : NotificationListenerService() {
                     body = body,
                     actionLabels = actionList
                 )
-                if (adapter.detectNewOrder(rawNotif)) {
+                val parsedOrder = if (adapter.detectNewOrder(rawNotif)) {
                     val snapshot = RawScreenSnapshot(
                         packageName = packageName,
                         screenClassName = "Notification",
                         visibleTexts = listOf(title, body).filter { it.isNotBlank() },
                         clickableLabels = actionList
                     )
-                    val parsedOrder = adapter.parseOrder(snapshot, profile)
-                    if (parsedOrder != null) {
-                        val insertedId = repo.insertOrder(parsedOrder)
-                        ConnectorRuntimeBridge.emitParsedOrder(parsedOrder.copy(id = insertedId))
+                    adapter.parseOrder(snapshot, profile)
+                } else {
+                    IndianOfferParser.parseOffer(
+                        packageName = packageName,
+                        title = title,
+                        lines = listOf(title, body).filter { it.isNotBlank() }
+                    )?.let { offer ->
+                        IndianOfferParser.toOrderRecord(offer, profile, fallbackAppLabel = appLabel)
                     }
+                }
+
+                if (parsedOrder != null) {
+                    val insertedId = repo.insertOrder(parsedOrder)
+                    ConnectorRuntimeBridge.emitParsedOrder(parsedOrder.copy(id = insertedId))
                 } else if (looksLikeCustomerChat(title, body, notification.channelId.orEmpty())) {
                     val sanitizedBody = RiderRepository.sanitizePersonalInfo(body.ifBlank { title })
                     if (sanitizedBody.isNotBlank()) {

@@ -1,21 +1,18 @@
 package com.example.ui.components
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,7 +21,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -32,14 +28,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -50,29 +48,28 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.RiderLanguage
+import com.example.voice.CopilotChatTurn
 import com.example.voice.VoiceState
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.sin
+import com.example.voice.WakeWordMatcher
 
 enum class VoiceSetupStep(val index: Int, val label: String) {
     ASK_NAME(0, "Your Name"),
     ASK_CITY(1, "Your City"),
-    ASK_ASSISTANT_NAME(2, "Her Wake Name"),
-    COMPLETE(3, "Ready to Ride")
+    ASK_ASSISTANT_NAME(2, "Wake Name"),
+    COMPLETE(3, "Ready")
 }
 
 data class WisprVoiceOverlayState(
@@ -86,9 +83,9 @@ data class WisprVoiceOverlayState(
 )
 
 /**
- * Full-screen Wispr Flow-style immersive dark glassmorphism Voice AI Co-Pilot overlay.
- * Features a massive morphing glowing liquid orb (cyan, emerald, violet) that breathes
- * smoothly to live audio RMS, floating transcription capsule, and automatic TTS -> Mic handoff.
+ * Full-screen hands-free Voice Co-Pilot overlay with GPU-light acoustic rings,
+ * state-reactive atmospheric backdrop, hideable upper header bar, selected delivery app icon,
+ * live multi-turn transcript, and automatic zero-touch TTS -> Mic handoff.
  */
 @Composable
 fun WisprVoiceCopilotOverlay(
@@ -98,247 +95,376 @@ fun WisprVoiceCopilotOverlay(
     voiceState: VoiceState,
     rmsDb: Float,
     partialTranscript: String,
+    isAiProcessing: Boolean = false,
+    activeDeliveryAppLabel: String? = null,
+    activeDeliveryAppPackage: String? = null,
+    copilotHistory: List<CopilotChatTurn> = emptyList(),
+    onQuickPrompt: (String) -> Unit = {},
     onTapOrb: () -> Unit,
     onStopSpeaking: () -> Unit,
     onSkipStep: () -> Unit,
     onClose: () -> Unit
 ) {
-    val displayName = assistantName.ifBlank { "Diya" }
-    val rmsNorm = if (voiceState == VoiceState.LISTENING) (rmsDb / 10f).coerceIn(0.18f, 1f) else 0.12f
-    val smoothRms by animateFloatAsState(
-        targetValue = rmsNorm,
-        animationSpec = spring(dampingRatio = 0.48f, stiffness = 260f),
-        label = "wispr_rms"
+    val displayName = assistantName.trim().ifBlank { WakeWordMatcher.DEFAULT_WAKE_NAME }
+    val assistantState = resolveAssistantState(
+        voiceState = voiceState,
+        isAiProcessing = isAiProcessing
     )
+    val isActive = assistantState != AssistantState.IDLE
+    val rmsNorm = if (assistantState == AssistantState.LISTENING) (rmsDb / 10f).coerceIn(0.18f, 1f) else 0.1f
 
-    val infinite = rememberInfiniteTransition(label = "wispr_orb_anim")
-    val phase by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(5200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "liquid_phase"
-    )
-    val breathe by infinite.animateFloat(
-        initialValue = 0.94f,
-        targetValue = 1.07f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1900, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "liquid_breathe"
-    )
+    val stateColors = rememberAnimatedVoiceStateColors(assistantState)
+    val accent = stateColors.core
+    val onAccent = stateColors.onCore
+    val cardSurface = MaterialTheme.colorScheme.surfaceContainer
+    val borderStroke = MaterialTheme.colorScheme.outlineVariant
+    val onBackdrop = MaterialTheme.colorScheme.onBackground
+    val mutedInk = MaterialTheme.colorScheme.onSurfaceVariant
 
-    val cyanGlow = Color(0xFF00E5FF)
-    val emeraldGlow = Color(0xFF00E676)
-    val violetGlow = Color(0xFF8B5CF6)
-    val deepBackdrop = Color(0xFF060913)
-    val midBackdrop = Color(0xFF0C1222)
+    var isTopBarHidden by rememberSaveable { mutableStateOf(false) }
 
-    Box(
+    RiderAtmosphericBackdrop(
+        accentGlow = accent,
+        secondaryGlow = stateColors.container,
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(deepBackdrop, midBackdrop, deepBackdrop)
-                )
-            )
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-            .testTag("wispr_voice_overlay"),
-        contentAlignment = Alignment.Center
+            .testTag("wispr_voice_overlay")
     ) {
-        Column(
+        Box(
             modifier = Modifier
-                .widthIn(max = 560.dp)
                 .fillMaxSize()
-                .padding(horizontal = 22.dp, vertical = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceBetween
+                .windowInsetsPadding(WindowInsets.safeDrawing),
+            contentAlignment = Alignment.Center
         ) {
-            // Top glass bar
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                HudStatusPill(
-                    text = if (state.isOnboardingSetup) {
-                        "HANDS-FREE VOICE SETUP · ${language.nativeName}"
-                    } else {
-                        "$displayName LIVE VOICE · ${language.nativeName}"
-                    },
-                    containerColor = Color.White.copy(alpha = 0.1f),
-                    contentColor = cyanGlow,
-                    pulseDot = voiceState != VoiceState.IDLE
-                )
-                IconButton(
-                    onClick = onClose,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.1f))
-                        .testTag("wispr_close_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Close full-screen voice mode",
-                        tint = Color.White
-                    )
-                }
-            }
-
-            if (state.isOnboardingSetup) {
-                HudStepTracker(
-                    steps = listOf("Name", "City", "Wake Name"),
-                    currentStepIndex = state.setupStep.index.coerceAtMost(2),
-                    completedCount = state.setupStep.index
-                )
-            }
-
-            // Centerpiece: Massive Morphing Liquid Glowing Orb
             Column(
+                modifier = Modifier
+                    .widthIn(max = 560.dp)
+                    .fillMaxSize()
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(18.dp)
+                verticalArrangement = Arrangement.SpaceBetween
             ) {
-                Box(
-                    modifier = Modifier.size(256.dp),
-                    contentAlignment = Alignment.Center
+                // Hideable Upper Bar (can be collapsed for a clean distraction-free assistant view)
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val center = Offset(size.width / 2f, size.height / 2f)
-                        val baseR = size.minDimension * 0.34f * breathe + (smoothRms * 26f)
+                    AnimatedVisibility(
+                        visible = !isTopBarHidden,
+                        enter = slideInVertically(tween(220)) { -it } + fadeIn(tween(220)) + expandVertically(),
+                        exit = slideOutVertically(tween(180)) { -it } + fadeOut(tween(180)) + shrinkVertically()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("wispr_top_bar"),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                HudStatusPill(
+                                    text = if (state.isOnboardingSetup) {
+                                        "Voice Setup · ${language.nativeName}"
+                                    } else {
+                                        when (assistantState) {
+                                            AssistantState.LISTENING -> "$displayName · Listening"
+                                            AssistantState.PROCESSING -> "$displayName · Processing"
+                                            AssistantState.SPEAKING -> "$displayName · Speaking"
+                                            AssistantState.IDLE -> "$displayName · Auto-Mic ON"
+                                        }
+                                    },
+                                    containerColor = stateColors.container,
+                                    contentColor = stateColors.onContainer,
+                                    borderColor = if (isActive) accent.copy(alpha = 0.45f) else Color.Transparent,
+                                    pulseDot = isActive,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    IconButton(
+                                        onClick = { isTopBarHidden = true },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clip(CircleShape)
+                                            .background(cardSurface)
+                                            .testTag("wispr_hide_top_bar_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.KeyboardArrowUp,
+                                            contentDescription = "Hide upper bar",
+                                            tint = onBackdrop
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = onClose,
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clip(CircleShape)
+                                            .background(cardSurface)
+                                            .testTag("wispr_close_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Close full-screen voice mode",
+                                            tint = onBackdrop
+                                        )
+                                    }
+                                }
+                            }
 
-                        // Outer ambient nebula glow
-                        drawCircle(
-                            brush = Brush.radialGradient(
-                                colors = listOf(
-                                    violetGlow.copy(alpha = 0.34f),
-                                    cyanGlow.copy(alpha = 0.18f),
-                                    Color.Transparent
-                                ),
-                                center = center,
-                                radius = size.minDimension * 0.5f
-                            ),
-                            radius = size.minDimension * 0.5f,
-                            center = center
-                        )
-
-                        // Organic morphing liquid blob 1 (Cyan -> Emerald)
-                        val path1 = buildLiquidBlobPath(
-                            center = center,
-                            baseRadius = baseR,
-                            phase = phase,
-                            wobbleAmp = 10f + smoothRms * 18f,
-                            lobes = 5
-                        )
-                        drawPath(
-                            path = path1,
-                            brush = Brush.linearGradient(
-                                colors = listOf(cyanGlow.copy(alpha = 0.65f), emeraldGlow.copy(alpha = 0.55f))
-                            )
-                        )
-
-                        // Organic morphing liquid blob 2 (Violet -> Cyan) counter-rotating
-                        val path2 = buildLiquidBlobPath(
-                            center = center,
-                            baseRadius = baseR * 0.90f,
-                            phase = -phase * 1.3f,
-                            wobbleAmp = 8f + smoothRms * 14f,
-                            lobes = 4
-                        )
-                        drawPath(
-                            path = path2,
-                            brush = Brush.linearGradient(
-                                colors = listOf(violetGlow.copy(alpha = 0.6f), cyanGlow.copy(alpha = 0.45f))
-                            )
-                        )
-
-                        // Crisp holographic plasma ring
-                        drawCircle(
-                            color = Color.White.copy(alpha = 0.42f),
-                            radius = baseR * 1.08f,
-                            center = center,
-                            style = Stroke(width = 2.5f)
-                        )
+                            if (!activeDeliveryAppLabel.isNullOrBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = cardSurface.copy(alpha = 0.92f),
+                                    border = BorderStroke(1.dp, borderStroke),
+                                    modifier = Modifier.testTag("wispr_active_app_chip")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        DeliveryAppIconBadge(
+                                            appName = activeDeliveryAppLabel,
+                                            packageName = activeDeliveryAppPackage.orEmpty(),
+                                            size = 24.dp
+                                        )
+                                        Text(
+                                            text = activeDeliveryAppLabel,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            color = onBackdrop,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "· Active App",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = mutedInk
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
 
-                    Surface(
-                        onClick = onTapOrb,
-                        shape = CircleShape,
-                        color = Color.White.copy(alpha = 0.16f),
-                        border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.45f)),
-                        modifier = Modifier
-                            .size(96.dp)
-                            .testTag("wispr_liquid_orb_button")
+                    AnimatedVisibility(
+                        visible = isTopBarHidden,
+                        enter = slideInVertically(tween(200)) { -it } + fadeIn(tween(200)),
+                        exit = slideOutVertically(tween(150)) { -it } + fadeOut(tween(150))
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = when (voiceState) {
-                                    VoiceState.SPEAKING -> Icons.Default.RecordVoiceOver
-                                    VoiceState.LISTENING -> Icons.Default.GraphicEq
-                                    VoiceState.IDLE -> Icons.Default.Mic
-                                },
-                                contentDescription = "Tap voice orb",
-                                tint = Color.White,
-                                modifier = Modifier.size(44.dp)
-                            )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(
+                                onClick = { isTopBarHidden = false },
+                                shape = RoundedCornerShape(50),
+                                color = cardSurface.copy(alpha = 0.92f),
+                                border = BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("wispr_show_top_bar_button")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (!activeDeliveryAppLabel.isNullOrBlank()) {
+                                        DeliveryAppIconBadge(
+                                            appName = activeDeliveryAppLabel,
+                                            packageName = activeDeliveryAppPackage.orEmpty(),
+                                            size = 20.dp
+                                        )
+                                    }
+                                    Icon(
+                                        imageVector = Icons.Default.KeyboardArrowDown,
+                                        contentDescription = "Show upper bar",
+                                        tint = accent,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "Show bar",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = onBackdrop
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = onClose,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .background(cardSurface.copy(alpha = 0.88f))
+                                    .testTag("wispr_compact_close_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Close full-screen voice mode",
+                                    tint = onBackdrop
+                                )
+                            }
                         }
                     }
                 }
 
-                VoiceEqualizerBars(
-                    active = voiceState != VoiceState.IDLE,
-                    rmsNormalized = if (voiceState == VoiceState.SPEAKING) 0.78f else smoothRms,
-                    barColor = if (voiceState == VoiceState.SPEAKING) emeraldGlow else cyanGlow
+                if (state.isOnboardingSetup) {
+                    HudStepTracker(
+                        steps = listOf("Name", "City", "Assistant Name"),
+                        currentStepIndex = state.setupStep.index.coerceAtMost(2),
+                        completedCount = state.setupStep.index
+                    )
+                }
+
+            // Centerpiece: Clean Partner Green voice circle + live multi-turn transcript
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically)
+            ) {
+                // Centerpiece: Animatable Blue (Listening) / Yellow (Processing) / Green (Speaking) Pulse Visualizer
+                VoicePulseVisualizer(
+                    state = assistantState,
+                    rmsNormalized = rmsNorm,
+                    onClick = onTapOrb,
+                    contentDescriptionText = "Tap voice button",
+                    useOutlinedIdleOrb = true,
+                    canvasSize = 196.dp,
+                    orbSize = 92.dp,
+                    iconSize = 40.dp,
+                    orbTestTag = "wispr_liquid_orb_button"
                 )
+
+                VoiceEqualizerBars(
+                    active = isActive,
+                    rmsNormalized = when (assistantState) {
+                        AssistantState.SPEAKING -> 0.72f
+                        AssistantState.PROCESSING -> 0.52f
+                        AssistantState.LISTENING -> rmsNorm
+                        AssistantState.IDLE -> 0.1f
+                    },
+                    barColor = accent
+                )
+
+                VoiceStateLegendRow(visualState = assistantState)
 
                 // Assistant Prompt
                 AnimatedContent(
                     targetState = state.assistantPrompt.ifBlank {
-                        when (voiceState) {
-                            VoiceState.SPEAKING -> "$displayName is speaking…"
-                            VoiceState.LISTENING -> "Listening hands-free… speak naturally"
-                            VoiceState.IDLE -> "Say \"Hey $displayName\" or tap the orb"
+                        when (assistantState) {
+                            AssistantState.SPEAKING -> "$displayName is speaking…"
+                            AssistantState.PROCESSING -> "$displayName is thinking…"
+                            AssistantState.LISTENING -> "Listening in ${language.nativeName}…"
+                            AssistantState.IDLE -> "Say \"$displayName\" or tap the mic"
                         }
                     },
-                    transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(150)) },
+                    transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
                     label = "wispr_prompt_text"
                 ) { prompt ->
                     Text(
                         text = prompt,
-                        style = MaterialTheme.typography.headlineSmall,
+                        style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
-                        color = Color.White,
+                        color = onBackdrop,
                         textAlign = TextAlign.Center
                     )
                 }
 
-                // Floating Glowing Live Transcription Capsule
+                // Live Speech Caption Box
                 Surface(
-                    shape = RoundedCornerShape(28.dp),
-                    color = Color.White.copy(alpha = 0.08f),
-                    border = BorderStroke(
-                        1.dp,
-                        Brush.horizontalGradient(listOf(cyanGlow.copy(alpha = 0.65f), emeraldGlow.copy(alpha = 0.65f), violetGlow.copy(alpha = 0.65f)))
-                    ),
+                    shape = RoundedCornerShape(16.dp),
+                    color = cardSurface,
+                    border = BorderStroke(1.dp, if (isActive) accent.copy(alpha = 0.55f) else borderStroke),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("wispr_live_transcript_capsule")
                 ) {
                     Text(
                         text = when {
+                            assistantState == AssistantState.PROCESSING -> "Processing your request with AI…"
                             partialTranscript.isNotBlank() -> "\"$partialTranscript\""
-                            voiceState == VoiceState.LISTENING -> "Listening in ${language.nativeName}… mic auto-armed"
-                            voiceState == VoiceState.SPEAKING -> "Mic auto-activates the millisecond speech finishes…"
-                            else -> "Zero-touch conversation ready"
+                            assistantState == AssistantState.LISTENING -> "Speak naturally in ${language.nativeName}…"
+                            assistantState == AssistantState.SPEAKING -> "Mic opens automatically when speech finishes"
+                            else -> "Hands-free ready · Tap mic or pick a quick question below"
                         },
                         style = MaterialTheme.typography.bodyLarge,
-                        color = if (partialTranscript.isNotBlank()) cyanGlow else Color.White.copy(alpha = 0.78f),
+                        color = if (partialTranscript.isNotBlank() || assistantState == AssistantState.PROCESSING) accent else mutedInk,
                         textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp)
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
                     )
+                }
+
+                // Recent Multi-Turn Voice Conversation Feed
+                if (!state.isOnboardingSetup && copilotHistory.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("wispr_conversation_history"),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        copilotHistory.takeLast(4).forEach { turn ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = if (turn.isUser) Arrangement.End else Arrangement.Start
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (turn.isUser) MaterialTheme.colorScheme.primaryContainer else cardSurface,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (turn.isUser) accent.copy(alpha = 0.3f) else borderStroke
+                                    ),
+                                    modifier = Modifier.widthIn(max = 420.dp)
+                                ) {
+                                    Text(
+                                        text = turn.text,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (turn.isUser) MaterialTheme.colorScheme.onPrimaryContainer else onBackdrop,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Quick Voice Prompts when not in setup
+                if (!state.isOnboardingSetup) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(
+                            "What's today's plan?",
+                            "Best earning tip now?",
+                            "How is fuel & weather?"
+                        ).forEachIndexed { idx, prompt ->
+                            AssistChip(
+                                onClick = { onQuickPrompt(prompt) },
+                                label = { Text(prompt, style = MaterialTheme.typography.labelMedium) },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("wispr_quick_prompt_$idx")
+                            )
+                        }
+                    }
                 }
 
                 // Captured voice setup pills
@@ -348,13 +474,13 @@ fun WisprVoiceCopilotOverlay(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         if (state.capturedName.isNotBlank()) {
-                            HudStatusPill("Rider: ${state.capturedName}", containerColor = emeraldGlow.copy(alpha = 0.16f), contentColor = emeraldGlow)
+                            HudStatusPill("Name: ${state.capturedName}", containerColor = MaterialTheme.colorScheme.primaryContainer, contentColor = MaterialTheme.colorScheme.onPrimaryContainer)
                         }
                         if (state.capturedCity.isNotBlank()) {
-                            HudStatusPill("City: ${state.capturedCity}", containerColor = cyanGlow.copy(alpha = 0.16f), contentColor = cyanGlow)
+                            HudStatusPill("City: ${state.capturedCity}", containerColor = cardSurface, contentColor = onBackdrop, borderColor = borderStroke)
                         }
                         if (state.capturedAssistantName.isNotBlank()) {
-                            HudStatusPill("AI: ${state.capturedAssistantName}", containerColor = violetGlow.copy(alpha = 0.22f), contentColor = Color.White)
+                            HudStatusPill("Assistant: ${state.capturedAssistantName}", containerColor = MaterialTheme.colorScheme.primaryContainer, contentColor = MaterialTheme.colorScheme.onPrimaryContainer)
                         }
                     }
                 }
@@ -368,70 +494,49 @@ fun WisprVoiceCopilotOverlay(
                 if (voiceState == VoiceState.SPEAKING) {
                     OutlinedButton(
                         onClick = onStopSpeaking,
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
-                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, borderStroke),
+                        shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .heightIn(min = 56.dp)
+                            .heightIn(min = 52.dp)
                     ) {
-                        Icon(Icons.Default.Stop, contentDescription = null, tint = Color.White)
+                        Icon(Icons.Default.Stop, contentDescription = null, tint = onBackdrop)
                         Spacer(Modifier.width(6.dp))
-                        Text("Interrupt", color = Color.White)
+                        Text("Stop", color = onBackdrop)
                     }
                 } else if (state.isOnboardingSetup) {
                     OutlinedButton(
                         onClick = onSkipStep,
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
-                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, borderStroke),
+                        shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .heightIn(min = 56.dp)
+                            .heightIn(min = 52.dp)
                             .testTag("wispr_skip_step_button")
                     ) {
-                        Text("Skip Step", color = Color.White)
+                        Text("Skip", color = onBackdrop)
                     }
                 }
 
                 Button(
                     onClick = onClose,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = emeraldGlow,
-                        contentColor = Color(0xFF04130A)
+                        containerColor = accent,
+                        contentColor = onAccent
                     ),
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 56.dp)
+                        .heightIn(min = 52.dp)
                         .testTag("wispr_done_button")
                 ) {
                     Text(
-                        text = if (state.isOnboardingSetup) "Continue to App" else "Back to HUD",
+                        text = if (state.isOnboardingSetup) "Continue" else "Done",
                         fontWeight = FontWeight.Bold
                     )
                 }
             }
         }
     }
-}
-
-private fun buildLiquidBlobPath(
-    center: Offset,
-    baseRadius: Float,
-    phase: Float,
-    wobbleAmp: Float,
-    lobes: Int
-): Path {
-    val path = Path()
-    val steps = 72
-    for (i in 0..steps) {
-        val theta = (i.toFloat() / steps.toFloat()) * (2.0 * PI).toFloat()
-        val wave = sin(theta * lobes + phase) * wobbleAmp +
-            cos(theta * (lobes - 2) - phase * 0.8f) * (wobbleAmp * 0.45f)
-        val r = baseRadius + wave
-        val x = center.x + cos(theta) * r
-        val y = center.y + sin(theta) * r
-        if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
     }
-    path.close()
-    return path
 }

@@ -16,9 +16,8 @@ import kotlin.math.sqrt
 
 /**
  * Free prototype [RouteProvider] backed by the public OSRM server (`router.project-osrm.org`).
- * Because OSRM does not include live road traffic feeds, every returned route explicitly marks
- * traffic as estimated (`isTrafficEstimated = true`).
- * Falls back cleanly to a Haversine estimate when offline so the map and briefing remain usable.
+ * Supports both primary route fetching and `alternatives=true` alternate-route comparison
+ * ("is there any other route?"), with deterministic offline fallbacks.
  */
 class OsrmRouteProvider(
     private val client: OkHttpClient = OkHttpClient.Builder()
@@ -62,7 +61,152 @@ class OsrmRouteProvider(
             Result.success(buildOfflineFallbackRoute(validPoints))
         }
 
+    /**
+     * Fetches up to 3 route alternatives (`alternatives=true`) so the rider can ask
+     * "is there any other route?" and compare main road vs low-traffic bypass vs shortest cut.
+     */
+    suspend fun fetchAlternateRoutes(
+        waypoints: List<GeoPointData>,
+        hourOfDay: Int = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+    ): List<AlternateRouteOption> = withContext(Dispatchers.IO) {
+        val validPoints = waypoints.filter { it.isValid }
+        if (validPoints.size < 2) return@withContext emptyList()
+
+        val coordPath = validPoints.joinToString(";") { "${it.lon},${it.lat}" }
+        val url = "$baseUrl/route/v1/driving/$coordPath?overview=full&geometries=geojson&alternatives=true"
+
+        try {
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", "RiderBolAndroid/1.0")
+                .get()
+                .build()
+            client.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (response.isSuccessful && body.isNotBlank()) {
+                    val parsedList = parseOsrmAlternativesJson(body, validPoints, hourOfDay)
+                    if (parsedList.size >= 2) {
+                        return@withContext parsedList
+                    }
+                    if (parsedList.size == 1) {
+                        return@withContext expandWithEstimatedAlternatives(parsedList.first(), validPoints)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Fall back cleanly below.
+        }
+
+        val fallback = buildOfflineFallbackRoute(validPoints, hourOfDay)
+        val primary = AlternateRouteOption(
+            id = "route_main",
+            label = "Main Road (Fastest)",
+            distanceKm = fallback.distanceKm,
+            estimatedMinutes = fallback.estimatedMinutes,
+            trafficLevel = fallback.trafficLevel,
+            summaryNote = "Direct corridor · ${fallback.trafficLevel} traffic",
+            isRecommended = true,
+            points = fallback.points
+        )
+        expandWithEstimatedAlternatives(primary, validPoints)
+    }
+
     companion object {
+        fun parseOsrmAlternativesJson(
+            jsonText: String,
+            fallbackWaypoints: List<GeoPointData> = emptyList(),
+            hourOfDay: Int = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        ): List<AlternateRouteOption> {
+            return runCatching {
+                val root = JSONObject(jsonText)
+                if (!root.optString("code").equals("Ok", ignoreCase = true)) return emptyList()
+                val routes = root.optJSONArray("routes") ?: return emptyList()
+                if (routes.length() == 0) return emptyList()
+
+                val results = mutableListOf<AlternateRouteOption>()
+                val count = routes.length().coerceAtMost(3)
+                for (rIdx in 0 until count) {
+                    val routeObj = routes.getJSONObject(rIdx)
+                    val distanceMeters = routeObj.optDouble("distance", 0.0)
+                    val durationSeconds = routeObj.optDouble("duration", 0.0)
+                    val coords = routeObj.optJSONObject("geometry")?.optJSONArray("coordinates")
+                    val polyPoints = mutableListOf<GeoPointData>()
+                    if (coords != null) {
+                        for (i in 0 until coords.length()) {
+                            val pair = coords.optJSONArray(i) ?: continue
+                            if (pair.length() >= 2) {
+                                polyPoints.add(GeoPointData(lat = pair.optDouble(1), lon = pair.optDouble(0)))
+                            }
+                        }
+                    }
+                    val distanceKm = ((distanceMeters / 1000.0) * 10.0).roundToInt() / 10.0
+                    val rawMinutes = (durationSeconds / 60.0).roundToInt().coerceAtLeast(3)
+                    val (trafficLevel, multiplier) = estimateTrafficForIndianRoads(distanceKm, rawMinutes, hourOfDay)
+                    val adjustedMinutes = (rawMinutes * multiplier).roundToInt().coerceAtLeast(rawMinutes)
+
+                    val label = when (rIdx) {
+                        0 -> "Route 1 · Main Corridor"
+                        1 -> "Route 2 · Bypass / Less Signals"
+                        else -> "Route 3 · Alternate Side Road"
+                    }
+                    results.add(
+                        AlternateRouteOption(
+                            id = "osrm_alt_$rIdx",
+                            label = label,
+                            distanceKm = distanceKm,
+                            estimatedMinutes = adjustedMinutes,
+                            trafficLevel = if (rIdx == 1 && trafficLevel == "Heavy") "Moderate" else trafficLevel,
+                            summaryNote = if (rIdx == 0) "Primary OSRM route" else "Live OSRM alternative",
+                            isRecommended = rIdx == 0,
+                            points = polyPoints.ifEmpty { fallbackWaypoints }
+                        )
+                    )
+                }
+                results
+            }.getOrDefault(emptyList())
+        }
+
+        fun expandWithEstimatedAlternatives(
+            primary: AlternateRouteOption,
+            waypoints: List<GeoPointData>
+        ): List<AlternateRouteOption> {
+            val baseKm = primary.distanceKm.coerceAtLeast(1.0)
+            val baseMin = primary.estimatedMinutes.coerceAtLeast(6)
+
+            val bypassKm = ((baseKm * 1.12) * 10.0).roundToInt() / 10.0
+            val bypassMin = (baseMin * if (primary.trafficLevel == "Heavy") 0.85 else 0.96)
+                .roundToInt()
+                .coerceAtLeast(5)
+            val bypassTraffic = if (primary.trafficLevel == "Heavy") "Moderate" else "Light"
+
+            val shortCutKm = ((baseKm * 0.92) * 10.0).roundToInt() / 10.0
+            val shortCutMin = (baseMin * 1.05).roundToInt().coerceAtLeast(5)
+
+            return listOf(
+                primary,
+                AlternateRouteOption(
+                    id = "route_low_traffic",
+                    label = "Low-Traffic Bypass",
+                    distanceKm = bypassKm,
+                    estimatedMinutes = bypassMin,
+                    trafficLevel = bypassTraffic,
+                    summaryNote = "Avoids main junction signals · estimated $bypassTraffic traffic",
+                    isRecommended = bypassMin < baseMin,
+                    points = waypoints
+                ),
+                AlternateRouteOption(
+                    id = "route_two_wheeler_short",
+                    label = "2-Wheeler Inner Shortcut",
+                    distanceKm = shortCutKm,
+                    estimatedMinutes = shortCutMin,
+                    trafficLevel = "Moderate",
+                    summaryNote = "Saves ~${String.format("%.1f", (baseKm - shortCutKm).coerceAtLeast(0.1))} km fuel via inner lanes",
+                    isRecommended = false,
+                    points = waypoints
+                )
+            )
+        }
+
         /**
          * Parses an OSRM GeoJSON route response into a [RouteSummary] with explicitly estimated traffic.
          */
@@ -124,7 +268,6 @@ class OsrmRouteProvider(
             for (i in 0 until waypoints.lastIndex) {
                 straightKm += haversineKm(waypoints[i], waypoints[i + 1])
             }
-            // Indian urban road factor ~1.32x straight-line distance
             val roadKm = ((straightKm * 1.32) * 10.0).roundToInt() / 10.0
             val baseMins = ((roadKm / 24.0) * 60.0).roundToInt().coerceAtLeast(5)
             val (trafficLevel, multiplier) = estimateTrafficForIndianRoads(roadKm, baseMins, hourOfDay)

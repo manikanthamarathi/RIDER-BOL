@@ -30,6 +30,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.BatteryStd
 import androidx.compose.material.icons.filled.Cloud
@@ -38,7 +39,6 @@ import androidx.compose.material.icons.filled.LocalGasStation
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Thermostat
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -63,6 +63,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.cloud.CloudShiftReport
 import com.example.core.FuelType
 import com.example.core.IndianCityFuelTable
 import com.example.core.VehicleEconomics
@@ -72,16 +73,23 @@ import com.example.data.DailyEarningsSummary
 import com.example.data.OrderRecordEntity
 import com.example.data.OrderStatus
 import com.example.data.RiderProfileEntity
+import com.example.earnings.RiderSupportTicket
+import com.example.earnings.SupportTicketCategory
+import com.example.orderbrief.ShiftLedgerReport
 import com.example.telemetry.BatteryTelemetry
 import com.example.telemetry.WeatherSnapshot
+import com.example.ui.components.AiShiftCoachCard
 import com.example.ui.components.AnimatedHudGaugeBar
 import com.example.ui.components.AnimatedHudNumber
+import com.example.ui.components.CloseShiftPerAppCard
 import com.example.ui.components.EarningsTrendChartCard
 import com.example.ui.components.HudSectionHeader
 import com.example.ui.components.HudStatusPill
+import com.example.ui.components.ShiftLedgerAndSupportCard
 import com.example.ui.components.StaggeredHudReveal
 import com.example.ui.components.VehicleHealthCard
 import com.example.voice.AiResponseState
+import com.example.voice.ShiftCoachUiState
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -96,6 +104,9 @@ fun PlanEarningsScreen(
     earnings: DailyEarningsSummary,
     recentOrders: List<OrderRecordEntity>,
     eodAiState: AiResponseState,
+    shiftCoachState: ShiftCoachUiState = ShiftCoachUiState.Idle,
+    onRefreshAiShiftCoach: () -> Unit = {},
+    onSpeakAiShiftCoach: () -> Unit = {},
     onRefreshTelemetry: () -> Unit,
     onUpdateFuelPercent: (Int) -> Unit,
     onUpdateOdometer: (Double) -> Unit,
@@ -103,7 +114,18 @@ fun PlanEarningsScreen(
     onSpeakVehicleHealth: () -> Unit,
     onSpeakPreRidePlan: () -> Unit,
     onSpeakEodSummary: () -> Unit,
-    onTriggerSos: () -> Unit
+    onTriggerSos: () -> Unit,
+    shiftLedger: ShiftLedgerReport? = null,
+    supportTickets: List<RiderSupportTicket> = emptyList(),
+    onSpeakShiftLedger: () -> Unit = {},
+    onLogLossOrWrongFill: (platform: String, reason: String, amountInr: Double, isWrongFill: Boolean) -> Unit = { _, _, _, _ -> },
+    onCreateSupportTicket: (platform: String, category: SupportTicketCategory, lossAmountInr: Double, note: String) -> Unit = { _, _, _, _ -> },
+    onToggleSupportTicket: (String) -> Unit = {},
+    onShareSupportTicket: (RiderSupportTicket) -> Unit = {},
+    savedCloudShiftReports: List<CloudShiftReport> = emptyList(),
+    isSavingShiftToCloud: Boolean = false,
+    lastCloudShiftSaveMessage: String? = null,
+    onCloseShiftAndSaveToCloud: () -> Unit = {}
 ) {
     val vehicleMode = VehicleMode.fromName(profile.vehicleMode)
     val fuelType = FuelType.fromName(profile.fuelType)
@@ -128,9 +150,9 @@ fun PlanEarningsScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Pre-Ride Plan & Pay", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                    Text("Earnings & Shift", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                     Text(
-                        text = "${profile.cityName} • ${vehicleMode.label} (${fuelType.label})",
+                        text = "${profile.cityName} · ${vehicleMode.label} (${fuelType.label})",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -154,7 +176,7 @@ fun PlanEarningsScreen(
                             .heightIn(min = 56.dp)
                             .testTag("speak_preride_button")
                     ) {
-                        Icon(Icons.Default.VolumeUp, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Speak Plan")
                     }
@@ -437,7 +459,7 @@ fun PlanEarningsScreen(
                                 .heightIn(min = 56.dp)
                                 .testTag("speak_eod_summary_button")
                         ) {
-                            Icon(Icons.Default.VolumeUp, contentDescription = null)
+                            Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
                             Text("Speak End-of-Day Summary", style = MaterialTheme.typography.titleMedium)
                         }
@@ -500,9 +522,52 @@ fun PlanEarningsScreen(
             }
         }
 
-        // Data-Driven Daily & Weekly Delivery Earnings Trends Chart
+        // AI Shift Coach (Structured Gemini JSON + Offline Fallback)
         item {
             StaggeredHudReveal(index = 3) {
+                AiShiftCoachCard(
+                    state = shiftCoachState,
+                    onRefresh = onRefreshAiShiftCoach,
+                    onSpeakAdvice = onSpeakAiShiftCoach
+                )
+            }
+        }
+
+        // App-Wise Calculation & Cloud Shift Close Card
+        if (shiftLedger != null) {
+            item {
+                StaggeredHudReveal(index = 3) {
+                    CloseShiftPerAppCard(
+                        ledger = shiftLedger,
+                        savedCloudReports = savedCloudShiftReports,
+                        isSavingShift = isSavingShiftToCloud,
+                        lastCloudSaveMessage = lastCloudShiftSaveMessage,
+                        onCloseAndSaveShift = onCloseShiftAndSaveToCloud
+                    )
+                }
+            }
+        }
+
+        // Shift Profit/Loss Ledger & Rider Support Tickets
+        if (shiftLedger != null) {
+            item {
+                StaggeredHudReveal(index = 3) {
+                    ShiftLedgerAndSupportCard(
+                        ledger = shiftLedger,
+                        tickets = supportTickets,
+                        onSpeakShiftLedger = onSpeakShiftLedger,
+                        onLogLossOrWrongFill = onLogLossOrWrongFill,
+                        onCreateTicket = onCreateSupportTicket,
+                        onToggleTicketStatus = onToggleSupportTicket,
+                        onShareTicket = onShareSupportTicket
+                    )
+                }
+            }
+        }
+
+        // Data-Driven Daily & Weekly Delivery Earnings Trends Chart
+        item {
+            StaggeredHudReveal(index = 4) {
                 EarningsTrendChartCard(orders = recentOrders)
             }
         }

@@ -191,7 +191,7 @@ object SituationPlanner {
 
         if (activeOrder != null) {
             val status = OrderStatus.fromName(activeOrder.status)
-            val assistant = profile.assistantName.ifBlank { "Diya" }
+            val assistant = profile.assistantName.ifBlank { "Rider Bol" }
             val nextHint = when (status) {
                 OrderStatus.INCOMING -> "Say \"Accept\" or \"Decline\" hands-free — Net ₹${activeOrder.netPayInr.roundToInt()}."
                 OrderStatus.ACCEPTED -> "Head to ${activeOrder.restaurantName}. Say \"Hey $assistant navigate\" for directions."
@@ -206,11 +206,11 @@ object SituationPlanner {
             )
         }
 
-        val assistant = profile.assistantName.ifBlank { "Diya" }
+        val assistant = profile.assistantName.ifBlank { "Rider Bol" }
         val lang = RiderLanguage.fromCode(profile.languageCode)
         return RiderSituationPlan(
             headline = "All Systems Road-Ready",
-            recommendation = "Battery ${battery.levelPercent}% · Range ${fuelRangeKm.roundToInt()} km · Say \"Hey $assistant\" anytime (${lang.nativeName}).",
+            recommendation = "Battery ${battery.levelPercent}% · Range ${fuelRangeKm.roundToInt()} km · Say \"$assistant\" anytime (${lang.nativeName}).",
             severity = SituationSeverity.INFO,
             spokenCue = "All systems ready. Battery ${battery.levelPercent} percent and ${fuelRangeKm.roundToInt()} kilometers range."
         )

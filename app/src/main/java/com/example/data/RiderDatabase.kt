@@ -42,7 +42,7 @@ abstract class RiderDatabase : RoomDatabase() {
 
         val MIGRATION_2_3 = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE rider_profile ADD COLUMN assistantName TEXT NOT NULL DEFAULT 'Diya'")
+                db.execSQL("ALTER TABLE rider_profile ADD COLUMN assistantName TEXT NOT NULL DEFAULT 'Rider Bol'")
                 db.execSQL("ALTER TABLE rider_profile ADD COLUMN wakeWordEnabled INTEGER NOT NULL DEFAULT 1")
                 db.execSQL("ALTER TABLE rider_profile ADD COLUMN odometerKm REAL NOT NULL DEFAULT 12450.0")
                 db.execSQL("ALTER TABLE rider_profile ADD COLUMN lastServiceOdometerKm REAL NOT NULL DEFAULT 10200.0")

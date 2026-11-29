@@ -4,21 +4,61 @@ import android.util.Log
 import com.example.core.CompetitionAssessment
 import com.example.core.FuelType
 import com.example.core.RiderLanguage
+import com.example.core.VehicleEconomics
+import com.example.core.VehicleHealthSnapshot
 import com.example.core.VehicleMode
 import com.example.data.DailyEarningsSummary
 import com.example.data.OrderRecordEntity
 import com.example.data.RiderProfileEntity
 import com.example.data.RiderRepository
+import com.example.telemetry.BatteryTelemetry
+import com.example.telemetry.WeatherSnapshot
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.Tool
+import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
 import kotlin.math.roundToInt
 
 private const val TAG = "RiderAiService"
+
+enum class RiderAiModelMode(
+    val modelName: String,
+    val label: String,
+    val badge: String
+) {
+    STANDARD_GROUNDED("gemini-3.8-flash", "Smart + Search", "3.8 Flash"),
+    FAST_LITE("gemini-3.5-flash-lite", "Fast Lite", "3.5 Lite")
+}
+
+data class CopilotChatTurn(
+    val isUser: Boolean,
+    val text: String,
+    val timestampMs: Long = System.currentTimeMillis()
+)
+
+data class AiShiftCoachInsight(
+    val headline: String,
+    val bestNextAction: String,
+    val recommendedMinNetPayInr: Int,
+    val estimatedHourlyInr: Int,
+    val spokenCoaching: String,
+    val isOfflineFallback: Boolean = false
+)
+
+sealed interface ShiftCoachUiState {
+    data object Idle : ShiftCoachUiState
+    data object Loading : ShiftCoachUiState
+    data class Success(val insight: AiShiftCoachInsight) : ShiftCoachUiState
+    data class Error(val message: String, val fallback: AiShiftCoachInsight) : ShiftCoachUiState
+}
 
 sealed interface AiResponseState {
     data object Idle : AiResponseState
@@ -29,11 +69,11 @@ sealed interface AiResponseState {
 }
 
 /**
- * Gemini AI service powered by Firebase AI Logic (`Firebase.ai` with `gemini-3.8-flash`).
+ * Gemini AI service powered by Firebase AI Logic (`Firebase.ai` with `gemini-3.8-flash` & `gemini-3.5-flash-lite`).
  * - Sends NO customer names, phone numbers, or addresses to Gemini.
  * - Lazily initialized after App Check setup in MainActivity.
- * - Surfaces authentic Gemini errors AND supplies deterministic offline template fallbacks
- *   built from the active order / earnings data so riders are never left stranded offline.
+ * - Supports multi-turn streaming chat with Google Search grounding, model mode switching,
+ *   multimodal audio clip transcription (`audio/mp4`), and structured JSON Shift Coach recommendations.
  */
 class RiderAiService {
 
@@ -41,32 +81,102 @@ class RiderAiService {
         Firebase.ai.generativeModel(modelName = "gemini-3.8-flash")
     }
 
+    private val groundedSearchModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.8-flash",
+            tools = listOf(Tool.googleSearch())
+        )
+    }
+
+    private val fastLiteModel by lazy {
+        Firebase.ai.generativeModel(modelName = "gemini-3.5-flash-lite")
+    }
+
+    private val shiftCoachSchema by lazy {
+        Schema.obj(
+            properties = mapOf(
+                "headline" to Schema.string(description = "Short 4-7 word title for the rider's current shift focus"),
+                "bestNextAction" to Schema.string(description = "One concrete, practical recommendation for the next 30-60 minutes"),
+                "recommendedMinNetPayInr" to Schema.integer(description = "Suggested minimum net pay in INR per order right now"),
+                "estimatedHourlyInr" to Schema.integer(description = "Realistic estimated net earnings per hour in INR"),
+                "spokenCoaching" to Schema.string(description = "Concise 2-sentence spoken advice in the rider's language, plain text only")
+            )
+        )
+    }
+
+    private val shiftCoachModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.8-flash",
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = shiftCoachSchema
+            }
+        )
+    }
+
+    /**
+     * Multi-turn streaming voice co-pilot powered by Gemini 3.8 Flash (with Google Search grounding)
+     * or Gemini 3.5 Flash-Lite for ultra-fast responses.
+     */
     fun streamOrderQuestion(
         order: OrderRecordEntity?,
         profile: RiderProfileEntity,
         question: String,
-        language: RiderLanguage
+        language: RiderLanguage,
+        recentHistory: List<CopilotChatTurn> = emptyList(),
+        earnings: DailyEarningsSummary? = null,
+        battery: BatteryTelemetry? = null,
+        weather: WeatherSnapshot? = null,
+        modelMode: RiderAiModelMode = RiderAiModelMode.STANDARD_GROUNDED,
+        availableOrdersCount: Int = 0
     ): Flow<AiResponseState> = flow {
         emit(AiResponseState.Loading)
         val sanitizedQuestion = RiderRepository.sanitizePersonalInfo(question)
-        val prompt = buildString {
-            appendLine("You are Rider Bol, a concise hands-free voice co-pilot for Indian delivery riders.")
+        val rangeKm = VehicleEconomics.calculateRemainingRangeKm(
+            tankCapacityUnits = profile.tankCapacityUnits,
+            currentFuelPercent = profile.currentFuelPercent,
+            mileageKmPerUnit = profile.mileageKmPerUnit
+        ).roundToInt()
+
+        val systemContext = buildString {
+            appendLine("You are Rider Bol, a concise, practical hands-free voice co-pilot for Indian delivery riders.")
             appendLine("Reply strictly in ${language.englishName} (${language.nativeName}).")
-            appendLine("Keep your answer short (2-3 spoken sentences, max 50 words), plain conversational text with NO markdown, NO bullet points, and NO asterisks so Text-to-Speech reads it naturally while riding.")
-            appendLine()
-            appendLine("Vehicle=${VehicleMode.fromName(profile.vehicleMode).label}, Fuel=${FuelType.fromName(profile.fuelType).label}, Mileage=${profile.mileageKmPerUnit}, City=${profile.cityName}, FuelPrice=Rs ${profile.fuelPricePerUnit}, TargetMinNetPay=Rs ${profile.autoAcceptMinNetPayInr}.")
+            appendLine("Keep your answer short (2-3 spoken sentences, max 55 words), plain natural speech with NO markdown, NO bullets, NO asterisks, and NO emojis so Text-to-Speech reads it clearly while riding.")
+            appendLine("Context (anonymized): Vehicle=${VehicleMode.fromName(profile.vehicleMode).label}, Fuel=${FuelType.fromName(profile.fuelType).label}, Mileage=${profile.mileageKmPerUnit}, City=${profile.cityName}, FuelPrice=Rs ${profile.fuelPricePerUnit}, FuelLeft=${profile.currentFuelPercent}% (~$rangeKm km), MinNetTarget=Rs ${profile.autoAcceptMinNetPayInr.roundToInt()}, AvailableOrders=$availableOrdersCount.")
+            if (earnings != null) {
+                appendLine("Today's Earnings: ${earnings.completedCount} delivered, Net Rs ${earnings.totalNetInr.roundToInt()}, Fuel Rs ${earnings.totalFuelInr.roundToInt()}, Distance ${String.format("%.1f", earnings.totalDistanceKm)} km.")
+            }
+            if (battery != null) {
+                appendLine("Battery: ${battery.levelPercent}% (${if (battery.isCharging) "charging" else "on battery"}). Weather: ${weather?.conditionLabel ?: "unknown"} ${weather?.temperatureC?.roundToInt() ?: ""}C.")
+            }
             if (order != null) {
-                appendLine("Order Metrics (anonymized): Platform=${order.platformName}, Distance=${order.distanceKm} km, Time=${order.estimatedMinutes} min, Traffic=${order.trafficLevel}, RestaurantsOnRoute=${order.restaurantsOnRoute}, GrossPay=Rs ${order.grossPayInr}, FuelCost=Rs ${order.fuelCostInr}, NetPayAfterFuel=Rs ${order.netPayInr}, CompetingRiders=${order.competingRidersCount}, Status=${order.status}.")
+                appendLine("Active Order: Platform=${order.platformName}, Restaurant=${order.restaurantName}, Distance=${order.distanceKm} km, ETA=${order.estimatedMinutes} min, Traffic=${order.trafficLevel}, Gross=Rs ${order.grossPayInr.roundToInt()}, Fuel=Rs ${order.fuelCostInr.roundToInt()}, Net=Rs ${order.netPayInr.roundToInt()}, Competing=${order.competingRidersCount}, Status=${order.status}.")
             } else {
                 appendLine("Active Order: None currently open.")
             }
-            appendLine("Rider asks: $sanitizedQuestion")
+        }
+
+        val chatHistory = buildList {
+            add(content("user") { text(systemContext) })
+            add(content("model") { text("Understood. Ready to help in ${language.englishName} with short spoken answers.") })
+            recentHistory.takeLast(6).forEach { turn ->
+                val clean = RiderRepository.sanitizePersonalInfo(turn.text).take(240)
+                if (clean.isNotBlank()) {
+                    add(content(if (turn.isUser) "user" else "model") { text(clean) })
+                }
+            }
+        }
+
+        val selectedModel = when (modelMode) {
+            RiderAiModelMode.STANDARD_GROUNDED -> groundedSearchModel
+            RiderAiModelMode.FAST_LITE -> fastLiteModel
         }
 
         val accumulated = StringBuilder()
         try {
             withTimeout(45_000L) {
-                model.generateContentStream(prompt).collect { chunk ->
+                val chat = selectedModel.startChat(history = chatHistory)
+                chat.sendMessageStream(sanitizedQuestion).collect { chunk ->
                     val piece = chunk.text.orEmpty()
                     if (piece.isNotEmpty()) {
                         accumulated.append(piece)
@@ -89,7 +199,7 @@ class RiderAiService {
             Log.e(TAG, "Gemini order Q&A timed out", e)
             emit(
                 AiResponseState.Error(
-                    message = "Gemini timed out — using offline order summary.",
+                    message = "AI request timed out — showing offline summary.",
                     offlineFallbackText = buildOfflineOrderFallback(order, profile)
                 )
             )
@@ -99,9 +209,126 @@ class RiderAiService {
             Log.e(TAG, "Gemini order Q&A failed", e)
             emit(
                 AiResponseState.Error(
-                    message = "Gemini offline (${e.localizedMessage ?: "no connection"}) — using local summary.",
+                    message = "Gemini unavailable (${e.localizedMessage ?: "offline"}) — using local summary.",
                     offlineFallbackText = buildOfflineOrderFallback(order, profile)
                 )
+            )
+        }
+    }
+
+    /**
+     * Multimodal Audio Transcription powered by Gemini 3.8 Flash (`audio/mp4`).
+     * Transcribes a rider's recorded custom customer message or a customer's voice clip
+     * cleanly into plain text.
+     */
+    suspend fun transcribeAudioClip(
+        audioBytes: ByteArray,
+        language: RiderLanguage,
+        translateForCustomer: Boolean = false
+    ): AiResponseState {
+        if (audioBytes.isEmpty()) {
+            return AiResponseState.Error("No audio recorded. Please try again.")
+        }
+        if (audioBytes.size > 19 * 1024 * 1024) {
+            return AiResponseState.Error("Audio clip is too large. Keep recordings under 30 seconds.")
+        }
+        val instruction = if (translateForCustomer) {
+            "Listen to this delivery rider audio clip (likely in ${language.englishName} or Indian English). " +
+                "Transcribe what was spoken and rewrite it as one short, polite customer delivery message in clear English. " +
+                "Return ONLY the final plain text message without quotes or markdown."
+        } else {
+            "Transcribe this short audio clip accurately. If the speaker is speaking ${language.englishName} (${language.nativeName}) or another Indian language, " +
+                "provide the clean spoken transcription in ${language.englishName} (${language.nativeName}). " +
+                "Return ONLY the plain text transcription without markdown or timestamps."
+        }
+        return try {
+            val response = withTimeout(45_000L) {
+                model.generateContent(
+                    content {
+                        inlineData(audioBytes, "audio/mp4")
+                        text(instruction)
+                    }
+                )
+            }
+            val text = response.text?.trim().orEmpty()
+            if (text.isNotBlank()) {
+                AiResponseState.Success(text)
+            } else {
+                AiResponseState.Error("Could not detect clear speech in the recording. Please try again.")
+            }
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Audio transcription timed out", e)
+            AiResponseState.Error("Audio transcription timed out after 45s. Please try a shorter clip.")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Audio transcription failed", e)
+            AiResponseState.Error("Transcription failed: ${e.localizedMessage ?: "network error"}")
+        }
+    }
+
+    /**
+     * Generates structured JSON Shift Coach recommendations via Gemini `responseSchema`
+     * so riders get actionable earnings, fuel, and target-pay guidance in one clean card.
+     */
+    suspend fun generateShiftCoachInsight(
+        earnings: DailyEarningsSummary,
+        profile: RiderProfileEntity,
+        battery: BatteryTelemetry,
+        weather: WeatherSnapshot?,
+        vehicleHealth: VehicleHealthSnapshot,
+        activeOrder: OrderRecordEntity?,
+        language: RiderLanguage
+    ): ShiftCoachUiState {
+        val rangeKm = VehicleEconomics.calculateRemainingRangeKm(
+            tankCapacityUnits = profile.tankCapacityUnits,
+            currentFuelPercent = profile.currentFuelPercent,
+            mileageKmPerUnit = profile.mileageKmPerUnit
+        ).roundToInt()
+
+        val fallback = buildOfflineShiftCoachFallback(
+            earnings = earnings,
+            profile = profile,
+            battery = battery,
+            weather = weather,
+            rangeKm = rangeKm
+        )
+
+        val prompt = """
+            Analyze this Indian delivery partner's live shift telemetry and return JSON matching the schema.
+            Write headline and bestNextAction in clear simple English (rider-friendly, no jargon).
+            Write spokenCoaching strictly in ${language.englishName} (${language.nativeName}) in 2 short spoken sentences (plain text, no markdown).
+
+            City: ${profile.cityName}
+            Vehicle: ${VehicleMode.fromName(profile.vehicleMode).label} (${FuelType.fromName(profile.fuelType).label}), Mileage: ${profile.mileageKmPerUnit}, Fuel left: ${profile.currentFuelPercent}% (~$rangeKm km range)
+            Current min net pay rule: Rs ${profile.autoAcceptMinNetPayInr.roundToInt()}
+            Today's completed orders: ${earnings.completedCount}, Declined: ${earnings.declinedCount}, Net profit: Rs ${earnings.totalNetInr.roundToInt()}, Fuel spent: Rs ${earnings.totalFuelInr.roundToInt()}, Net/km: Rs ${String.format("%.1f", earnings.netPerKm)}
+            Battery: ${battery.levelPercent}% (${if (battery.isCharging) "charging" else "on battery"}), Temp: ${battery.temperatureCelsius.roundToInt()}C
+            Weather: ${weather?.conditionLabel ?: "Unknown"} ${weather?.temperatureC?.roundToInt() ?: ""}C ${weather?.alertMessage ?: ""}
+            Maintenance: ${vehicleHealth.urgency.label} (${vehicleHealth.kmUntilNextService.roundToInt()} km to next service)
+            Active Order: ${activeOrder?.let { "${it.platformName}, ${it.distanceKm} km, Net Rs ${it.netPayInr.roundToInt()}, Traffic ${it.trafficLevel}" } ?: "None"}
+        """.trimIndent()
+
+        return try {
+            val response = withTimeout(45_000L) {
+                shiftCoachModel.generateContent(prompt)
+            }
+            val jsonString = response.text?.trim().orEmpty()
+            if (jsonString.isBlank()) {
+                return ShiftCoachUiState.Error("AI Shift Coach returned an empty response.", fallback)
+            }
+            val parsed = parseShiftCoachJson(jsonString, fallback)
+            ShiftCoachUiState.Success(parsed)
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "AI Shift Coach timed out", e)
+            ShiftCoachUiState.Error("AI Shift Coach timed out — showing smart local tips.", fallback)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "AI Shift Coach failed", e)
+            ShiftCoachUiState.Error(
+                message = "AI Shift Coach offline (${e.localizedMessage ?: "no connection"}).",
+                fallback = fallback
             )
         }
     }
@@ -114,16 +341,12 @@ class RiderAiService {
         val prompt = """
             You are Rider Bol, a hands-free voice co-pilot for Indian delivery riders.
             Speak an ultra-clear order brief strictly in ${language.englishName} (${language.nativeName}).
-            Include: platform (${order.platformName}), distance (${order.distanceKm} km), traffic (${order.trafficLevel}), restaurants on route (${order.restaurantsOnRoute}), gross pay (Rs ${order.grossPayInr.roundToInt()}), net pay after fuel (Rs ${order.netPayInr.roundToInt()}), time (${order.estimatedMinutes} mins), and a quick Accept or Skip verdict based on min net pay target Rs ${profile.autoAcceptMinNetPayInr.roundToInt()}.
-            Output plain spoken text only (max 45 words, no markdown or bullets).
+            Include: platform (${order.platformName}), restaurant (${order.restaurantName}), distance (${order.distanceKm} km), traffic (${order.trafficLevel}), gross pay (Rs ${order.grossPayInr.roundToInt()}), net pay after fuel (Rs ${order.netPayInr.roundToInt()}), time (${order.estimatedMinutes} mins), competing riders (${order.competingRidersCount}), and ask whether to Accept or Skip based on min net pay target Rs ${profile.autoAcceptMinNetPayInr.roundToInt()}.
+            Output plain spoken text only (max 48 words, no markdown or bullets).
         """.trimIndent()
         return runUnaryGeneration(prompt, offlineFallback = buildOfflineOrderFallback(order, profile))
     }
 
-    /**
-     * Competition score and verdict are already computed deterministically offline by [CompetitionScorer].
-     * Gemini is used ONLY to turn that deterministic result into a natural spoken explanation.
-     */
     suspend fun explainCompetitionResult(
         order: OrderRecordEntity,
         assessment: CompetitionAssessment,
@@ -134,6 +357,7 @@ class RiderAiService {
             Our offline competition engine already decided:
             Verdict: ${assessment.verdict.label} (Score ${assessment.score}/100).
             Metrics: ${order.platformName}, net pay Rs ${order.netPayInr.roundToInt()} (Rs ${String.format("%.1f", assessment.netPayPerKm)} per km), ${order.distanceKm} km, ${order.estimatedMinutes} mins, ${order.trafficLevel} traffic, ${assessment.competingRidersCount} competing riders nearby.
+            Remind the rider that whoever accepts first gets the order.
             Speak a clear 2-sentence explanation matching this exact verdict (${assessment.verdict.label}). Plain spoken text only, no markdown.
         """.trimIndent()
         return runUnaryGeneration(prompt, offlineFallback = assessment.offlineSummary)
@@ -146,8 +370,8 @@ class RiderAiService {
     ): AiResponseState {
         val safeText = RiderRepository.sanitizePersonalInfo(riderText)
         val prompt = """
-            Translate this short delivery rider message from ${riderLanguage.englishName} into natural, polite $targetCustomerLanguage to send in a delivery app chat.
-            Do not add any quotes, explanations, or markdown — return ONLY the translated message ready to send.
+            Translate this short delivery rider message from ${riderLanguage.englishName} (${riderLanguage.nativeName}) into natural, polite $targetCustomerLanguage so it can be spoken aloud to the customer or sent in chat.
+            Do not add any quotes, explanations, transliteration notes, or markdown — return ONLY the translated message in $targetCustomerLanguage.
             Message: "$safeText"
         """.trimIndent()
         return runUnaryGeneration(prompt, offlineFallback = safeText)
@@ -155,29 +379,86 @@ class RiderAiService {
 
     suspend fun translateCustomerReplyForRider(
         customerMessage: String,
-        riderLanguage: RiderLanguage
+        riderLanguage: RiderLanguage,
+        customerLanguageHint: String = "auto-detected Indian or English language"
     ): AiResponseState {
         val safeText = RiderRepository.sanitizePersonalInfo(customerMessage)
         val prompt = """
-            Translate this customer delivery message into clear spoken ${riderLanguage.englishName} (${riderLanguage.nativeName}) so it can be read aloud to a riding delivery partner.
-            Return ONLY the concise spoken translation, plain text, no markdown.
+            A delivery customer spoke or sent this message (language hint: $customerLanguageHint).
+            Translate it accurately into natural, clear spoken ${riderLanguage.englishName} (${riderLanguage.nativeName}) so the delivery rider understands immediately when read aloud.
+            Return ONLY the concise spoken translation in ${riderLanguage.nativeName}, plain text, no markdown or quotes.
             Customer message: "$safeText"
         """.trimIndent()
         return runUnaryGeneration(prompt, offlineFallback = safeText)
     }
 
+    suspend fun generateTodayAnalysis(
+        earnings: DailyEarningsSummary,
+        profile: RiderProfileEntity,
+        battery: BatteryTelemetry,
+        weather: WeatherSnapshot?,
+        vehicleHealth: VehicleHealthSnapshot,
+        activeOrder: OrderRecordEntity?,
+        connectedAppNames: List<String>,
+        language: RiderLanguage
+    ): AiResponseState {
+        val rangeKm = VehicleEconomics.calculateRemainingRangeKm(
+            tankCapacityUnits = profile.tankCapacityUnits,
+            currentFuelPercent = profile.currentFuelPercent,
+            mileageKmPerUnit = profile.mileageKmPerUnit
+        ).roundToInt()
+        val weatherSummary = if (weather?.isLive == true) {
+            "${weather.conditionLabel}, ${weather.temperatureC.roundToInt()}C" +
+                (weather.alertMessage?.let { " ($it)" } ?: "")
+        } else {
+            "Live weather not loaded yet"
+        }
+        val activeSummary = if (activeOrder != null) {
+            "Active order: ${activeOrder.platformName} at ${activeOrder.restaurantName}, ${activeOrder.distanceKm} km, net pay Rs ${activeOrder.netPayInr.roundToInt()}, status ${activeOrder.status}."
+        } else {
+            "No active order right now."
+        }
+        val connectedSummary = connectedAppNames.takeIf { it.isNotEmpty() }?.joinToString(", ") ?: "None selected"
+
+        val prompt = """
+            You are Rider Bol, a practical hands-free voice co-pilot for Indian delivery riders.
+            The rider asked what is happening today ("what's today's things").
+            Analyze the live data below and reply strictly in ${language.englishName} (${language.nativeName}).
+            Keep it crisp, practical, and spoken naturally in 3-4 short sentences (max 65 words). Plain text only — NO markdown, NO bullets, NO emojis.
+
+            Rider: ${profile.name.ifBlank { "Rider" }}, City: ${profile.cityName}
+            Connected apps: $connectedSummary
+            Today's real earnings: ${earnings.completedCount} orders completed, gross Rs ${earnings.totalGrossInr.roundToInt()}, fuel Rs ${earnings.totalFuelInr.roundToInt()}, net profit Rs ${earnings.totalNetInr.roundToInt()} (${String.format("%.1f", earnings.totalDistanceKm)} km).
+            $activeSummary
+            Phone battery: ${battery.levelPercent}% (${if (battery.isCharging) "charging" else "not charging"}).
+            Weather: $weatherSummary.
+            Fuel & Vehicle: ${profile.currentFuelPercent}% fuel (~$rangeKm km range), maintenance: ${vehicleHealth.urgency.label} (${vehicleHealth.kmUntilNextService.roundToInt()} km to service).
+        """.trimIndent()
+
+        val offlineFallback = "Today in ${profile.cityName}: ${earnings.completedCount} orders done, ₹${earnings.totalNetInr.roundToInt()} net profit. " +
+            "Battery ${battery.levelPercent} percent, fuel range $rangeKm km, weather $weatherSummary. $activeSummary"
+        return runUnaryGeneration(prompt, offlineFallback = offlineFallback)
+    }
+
     suspend fun generateEndOfDaySummary(
         earnings: DailyEarningsSummary,
         profile: RiderProfileEntity,
-        language: RiderLanguage
+        language: RiderLanguage,
+        perAppSummary: String = ""
     ): AiResponseState {
+        val rangeKm = VehicleEconomics.calculateRemainingRangeKm(
+            tankCapacityUnits = profile.tankCapacityUnits,
+            currentFuelPercent = profile.currentFuelPercent,
+            mileageKmPerUnit = profile.mileageKmPerUnit
+        ).roundToInt()
         val prompt = """
             You are Rider Bol giving an encouraging end-of-day voice summary strictly in ${language.englishName} (${language.nativeName}).
-            Vehicle: ${VehicleMode.fromName(profile.vehicleMode).label} (${FuelType.fromName(profile.fuelType).label}).
+            Vehicle: ${VehicleMode.fromName(profile.vehicleMode).label} (${FuelType.fromName(profile.fuelType).label}), Fuel left: ${profile.currentFuelPercent}% (~$rangeKm km).
             Today's stats: ${earnings.completedCount} orders completed, ${earnings.declinedCount} declined, gross pay Rs ${earnings.totalGrossInr.roundToInt()}, fuel cost Rs ${earnings.totalFuelInr.roundToInt()}, net profit Rs ${earnings.totalNetInr.roundToInt()}, distance ${String.format("%.1f", earnings.totalDistanceKm)} km, net per km Rs ${String.format("%.1f", earnings.netPerKm)}.
-            Give a crisp 2-3 sentence spoken recap with one helpful tip for tomorrow. No markdown or symbols.
+            Per-app breakdown: ${perAppSummary.ifBlank { "Not split by app yet" }}.
+            Give a crisp 3-sentence spoken recap including per-app earnings, fuel left, and one helpful tip for tomorrow. No markdown or symbols.
         """.trimIndent()
-        val offlineEod = "Today you completed ${earnings.completedCount} orders for ₹${earnings.totalGrossInr.roundToInt()} gross, ₹${earnings.totalFuelInr.roundToInt()} fuel, leaving ₹${earnings.totalNetInr.roundToInt()} net profit at ₹${String.format("%.1f", earnings.netPerKm)} per kilometer."
+        val offlineEod = "Today you completed ${earnings.completedCount} orders across ${String.format("%.1f", earnings.totalDistanceKm)} km for ₹${earnings.totalGrossInr.roundToInt()} gross, ₹${earnings.totalFuelInr.roundToInt()} fuel, leaving ₹${earnings.totalNetInr.roundToInt()} net profit with ${profile.currentFuelPercent}% (~$rangeKm km) fuel left."
         return runUnaryGeneration(prompt, offlineFallback = offlineEod)
     }
 
@@ -220,10 +501,62 @@ class RiderAiService {
         profile: RiderProfileEntity
     ): String {
         if (order == null) {
-            return "No active order right now. Tap Test Order or wait for a live delivery alert."
+            return "No active order right now. Open your connected delivery app or ask Rider Bol for today's update."
         }
         val meetsRule = order.netPayInr >= profile.autoAcceptMinNetPayInr && order.distanceKm <= profile.autoAcceptMaxKm
         val recommendation = if (meetsRule) "Meets your target — good to accept." else "Below your target — consider skipping."
         return "${order.platformName}: ${order.distanceKm} km, ${order.estimatedMinutes} mins, ${order.trafficLevel} traffic. Gross ₹${order.grossPayInr.roundToInt()}, fuel ₹${order.fuelCostInr.roundToInt()}, net ₹${order.netPayInr.roundToInt()}. $recommendation"
+    }
+
+    companion object {
+        internal fun parseShiftCoachJson(
+            rawJson: String,
+            fallback: AiShiftCoachInsight
+        ): AiShiftCoachInsight {
+            val json = JSONObject(rawJson)
+            return AiShiftCoachInsight(
+                headline = json.optString("headline").ifBlank { fallback.headline },
+                bestNextAction = json.optString("bestNextAction").ifBlank { fallback.bestNextAction },
+                recommendedMinNetPayInr = json.optInt("recommendedMinNetPayInr", fallback.recommendedMinNetPayInr)
+                    .coerceIn(20, 500),
+                estimatedHourlyInr = json.optInt("estimatedHourlyInr", fallback.estimatedHourlyInr)
+                    .coerceIn(80, 1200),
+                spokenCoaching = json.optString("spokenCoaching").ifBlank { fallback.spokenCoaching },
+                isOfflineFallback = false
+            )
+        }
+
+        internal fun buildOfflineShiftCoachFallback(
+            earnings: DailyEarningsSummary,
+            profile: RiderProfileEntity,
+            battery: BatteryTelemetry,
+            weather: WeatherSnapshot?,
+            rangeKm: Int
+        ): AiShiftCoachInsight {
+            val minTarget = profile.autoAcceptMinNetPayInr.roundToInt().coerceAtLeast(35)
+            val estHourly = if (earnings.completedCount > 0 && earnings.netPerKm > 0) {
+                (earnings.netPerKm * 18.0).roundToInt().coerceIn(140, 480)
+            } else {
+                220
+            }
+            val (headline, action) = when {
+                battery.isLowBattery ->
+                    "Charge phone before peak orders" to "Battery is at ${battery.levelPercent}%. Plug into your bike charger so GPS and voice stay live."
+                rangeKm < 35 ->
+                    "Quick fuel top-up recommended" to "Only ~$rangeKm km range left. Refuel before taking orders over 4 km."
+                weather?.alertMessage != null ->
+                    "Ride safe — weather surge active" to "${weather.alertMessage} Prioritize shorter high-net orders near your zone."
+                else ->
+                    "Target short ₹$minTarget+ net trips" to "Stay near busy restaurant clusters in ${profile.cityName} and filter orders above ₹$minTarget net after fuel."
+            }
+            return AiShiftCoachInsight(
+                headline = headline,
+                bestNextAction = action,
+                recommendedMinNetPayInr = minTarget,
+                estimatedHourlyInr = estHourly,
+                spokenCoaching = "$headline. $action",
+                isOfflineFallback = true
+            )
+        }
     }
 }

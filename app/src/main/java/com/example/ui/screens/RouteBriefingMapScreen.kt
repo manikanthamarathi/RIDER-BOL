@@ -72,10 +72,12 @@ import com.example.core.RiderLanguage
 import com.example.core.VehicleEconomics
 import com.example.data.OrderRecordEntity
 import com.example.data.RiderProfileEntity
+import com.example.routing.AlternateRouteOption
 import com.example.routing.GeoPointData
 import com.example.routing.RouteSummary
 import com.example.telemetry.BatteryTelemetry
 import com.example.telemetry.WeatherSnapshot
+import com.example.ui.components.AlternateRoutesCard
 import com.example.ui.components.HudSectionHeader
 import com.example.ui.components.HudStatusPill
 import com.example.ui.components.RiderRouteMapView
@@ -98,7 +100,11 @@ fun RouteBriefingMapScreen(
     onSaveManualHome: (label: String, lat: Double, lon: Double) -> Unit,
     onSetHomeGeofenceEnabled: (enabled: Boolean, consentAccepted: Boolean) -> Unit,
     onLoadSampleOrder: () -> Unit,
-    onLaunchTurnByTurn: () -> Unit
+    onLaunchTurnByTurn: () -> Unit,
+    alternateRoutes: List<AlternateRouteOption> = emptyList(),
+    isAlternateRoutesLoading: Boolean = false,
+    onRequestAlternateRoutes: () -> Unit = {},
+    onSelectAlternateRoute: (AlternateRouteOption) -> Unit = {}
 ) {
     val context = LocalContext.current
     val language = RiderLanguage.fromCode(profile.languageCode)
@@ -225,7 +231,7 @@ fun RouteBriefingMapScreen(
                             Text("Start Day Briefing", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         FilledTonalButton(
-                            onClick = if (activeOrder != null) onLaunchTurnByTurn else onLoadSampleOrder,
+                            onClick = if (activeOrder != null) onLaunchTurnByTurn else onRefreshRoute,
                             shape = RoundedCornerShape(16.dp),
                             modifier = Modifier
                                 .weight(1f)
@@ -233,15 +239,27 @@ fun RouteBriefingMapScreen(
                                 .testTag("route_action_secondary_button")
                         ) {
                             Icon(
-                                imageVector = if (activeOrder != null) Icons.Default.Navigation else Icons.Default.PlayArrow,
+                                imageVector = if (activeOrder != null) Icons.Default.Navigation else Icons.Default.Refresh,
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(Modifier.width(4.dp))
-                            Text(if (activeOrder != null) "Navigate" else "Test Order", maxLines = 1)
+                            Text(if (activeOrder != null) "Navigate" else "Refresh Map", maxLines = 1)
                         }
                     }
                 }
+            }
+        }
+
+        // 1b. Alternate Route Suggestions ("Is there any other route?")
+        item {
+            StaggeredHudReveal(index = 1) {
+                AlternateRoutesCard(
+                    routes = alternateRoutes,
+                    isLoading = isAlternateRoutesLoading,
+                    onRequestAlternateRoutes = onRequestAlternateRoutes,
+                    onSelectRouteAndNavigate = onSelectAlternateRoute
+                )
             }
         }
 
@@ -252,9 +270,7 @@ fun RouteBriefingMapScreen(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     shape = RoundedCornerShape(20.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .animateContentSize(spring(dampingRatio = 0.85f))
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
                         modifier = Modifier

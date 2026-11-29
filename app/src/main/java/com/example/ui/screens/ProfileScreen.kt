@@ -34,7 +34,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.DirectionsBike
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.Download
@@ -46,7 +48,6 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.TwoWheeler
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -104,7 +105,7 @@ fun ProfileScreen(
     val context = LocalContext.current
 
     var name by remember(profile.updatedAt) { mutableStateOf(profile.name) }
-    var assistantName by remember(profile.updatedAt) { mutableStateOf(profile.assistantName.ifBlank { "Diya" }) }
+    var assistantName by remember(profile.updatedAt) { mutableStateOf(profile.assistantName.ifBlank { "Rider Bol" }) }
     var wakeWordEnabled by remember(profile.updatedAt) { mutableStateOf(profile.wakeWordEnabled) }
     var selectedLang by remember(profile.updatedAt) { mutableStateOf(RiderLanguage.fromCode(profile.languageCode)) }
     var vehicleMode by remember(profile.updatedAt) { mutableStateOf(VehicleMode.fromName(profile.vehicleMode)) }
@@ -196,7 +197,7 @@ fun ProfileScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "Saved locally on device (zero cloud PII)",
+                                    text = "Saved privately on this phone",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -213,11 +214,11 @@ fun ProfileScreen(
                         ) {
                             Icon(
                                 imageVector = if (profile.darkThemeEnabled) Icons.Default.LightMode else Icons.Default.DarkMode,
-                                contentDescription = if (profile.darkThemeEnabled) "Switch to daylight theme" else "Switch to dark helmet HUD theme",
+                                contentDescription = if (profile.darkThemeEnabled) "Switch to light theme" else "Switch to dark theme",
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(Modifier.width(4.dp))
-                            Text(if (profile.darkThemeEnabled) "Day" else "HUD", style = MaterialTheme.typography.labelLarge)
+                            Text(if (profile.darkThemeEnabled) "Light" else "Dark", style = MaterialTheme.typography.labelLarge)
                         }
                     }
                 }
@@ -230,8 +231,7 @@ fun ProfileScreen(
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    shape = RoundedCornerShape(20.dp),
-                    modifier = Modifier.animateContentSize(spring(dampingRatio = 0.85f))
+                    shape = RoundedCornerShape(20.dp)
                 ) {
                     Column(
                         modifier = Modifier
@@ -242,7 +242,7 @@ fun ProfileScreen(
                         HudSectionHeader(
                             stepNumber = "1",
                             title = "Name, Wake Word & Language",
-                            subtitle = "Say \"Hey ${assistantName.ifBlank { "Diya" }}\" hands-free · 12 languages",
+                            subtitle = "Say \"${assistantName.ifBlank { "Rider Bol" }}\" hands-free · 12 languages",
                             trailing = {
                                 IconButton(
                                     onClick = { onPreviewLanguage(selectedLang) },
@@ -253,7 +253,7 @@ fun ProfileScreen(
                                         .testTag("profile_preview_voice_button")
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.VolumeUp,
+                                        imageVector = Icons.AutoMirrored.Filled.VolumeUp,
                                         contentDescription = "Test spoken greeting in ${selectedLang.englishName}",
                                         tint = MaterialTheme.colorScheme.primary
                                     )
@@ -397,6 +397,7 @@ fun ProfileScreen(
                                     VehicleMode.BIKE, VehicleMode.SCOOTER -> Icons.Default.TwoWheeler
                                     VehicleMode.AUTO -> Icons.Default.ElectricRickshaw
                                     VehicleMode.CAR -> Icons.Default.DirectionsCar
+                                    VehicleMode.CYCLE -> Icons.AutoMirrored.Filled.DirectionsBike
                                 }
                                 FilterChip(
                                     selected = mode == vehicleMode,
@@ -699,8 +700,8 @@ fun ProfileScreen(
                         validationError = "Enter tank/battery capacity between ${fuelType.minTank} and ${fuelType.maxTank} ${fuelType.unitLabel} for ${fuelType.label}."
                         return@Button
                     }
-                    val parsedPrice = fuelPriceText.toDoubleOrNull()
-                    if (parsedPrice == null || parsedPrice <= 0.0 || parsedPrice > 500.0) {
+                    val parsedPrice = if (fuelType == FuelType.NONE) 0.0 else fuelPriceText.toDoubleOrNull()
+                    if (fuelType != FuelType.NONE && (parsedPrice == null || parsedPrice <= 0.0 || parsedPrice > 500.0)) {
                         validationError = "Enter a valid fuel price between ₹1 and ₹500."
                         return@Button
                     }
@@ -709,7 +710,7 @@ fun ProfileScreen(
                     onSaveProfile(
                         profile.copy(
                             name = name.trim(),
-                            assistantName = assistantName.trim().ifBlank { "Diya" },
+                            assistantName = assistantName.trim().ifBlank { "Rider Bol" },
                             wakeWordEnabled = wakeWordEnabled,
                             languageCode = selectedLang.code,
                             vehicleMode = vehicleMode.name,
@@ -717,7 +718,7 @@ fun ProfileScreen(
                             mileageKmPerUnit = coercedFuel.clampMileage(parsedMileage),
                             tankCapacityUnits = coercedFuel.clampTank(parsedTank),
                             cityName = cityName,
-                            fuelPricePerUnit = parsedPrice,
+                            fuelPricePerUnit = parsedPrice ?: 0.0,
                             autoAcceptEnabled = autoAcceptEnabled,
                             autoAcceptMinNetPayInr = minNetPayText.toDoubleOrNull() ?: 45.0,
                             autoAcceptMaxKm = maxKmText.toDoubleOrNull() ?: 6.0,

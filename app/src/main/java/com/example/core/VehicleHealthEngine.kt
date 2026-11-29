@@ -36,6 +36,7 @@ object VehicleHealthEngine {
             VehicleMode.SCOOTER -> 3000
             VehicleMode.AUTO -> 5000
             VehicleMode.CAR -> 7500
+            VehicleMode.CYCLE -> 1500
         }
     }
 

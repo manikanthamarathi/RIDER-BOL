@@ -36,6 +36,7 @@ object NavigationRouteHelper {
         val vehicleMode = VehicleMode.fromName(profile.vehicleMode)
         val travelModeCode = when (vehicleMode) {
             VehicleMode.BIKE, VehicleMode.SCOOTER -> "l" // Two-wheeler navigation mode
+            VehicleMode.CYCLE -> "b"                     // Bicycle navigation mode
             VehicleMode.AUTO, VehicleMode.CAR -> "d"     // Driving navigation mode
         }
 

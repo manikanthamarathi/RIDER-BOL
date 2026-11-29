@@ -21,11 +21,22 @@ sealed interface RiderIntent {
     data class TranslateChatForCustomer(val riderMessage: String) : RiderIntent
     data object CheckCompetition : RiderIntent
     data object PreRidePlan : RiderIntent
+    data object DailyAnalysis : RiderIntent
+    data object CustomerVoiceTranslate : RiderIntent
     data object EarningsSummary : RiderIntent
     data object TriggerSos : RiderIntent
     data object ConfirmYes : RiderIntent
     data object ConfirmNo : RiderIntent
     data object UndoAction : RiderIntent
+    data class OpenDeliveryApp(val appQuery: String) : RiderIntent
+    data object TellAvailableDeliveries : RiderIntent
+    data object SuggestAlternateRoute : RiderIntent
+    data object FilterHighPriceLowDistance : RiderIntent
+    data object MilestoneArrivedRestaurant : RiderIntent
+    data object MilestoneLeavingRestaurant : RiderIntent
+    data object MilestoneNearCustomer : RiderIntent
+    data object CustomerWantsToSpeak : RiderIntent
+    data object CloseShiftSummary : RiderIntent
     data class AskAiQuestion(val question: String) : RiderIntent
 }
 
@@ -99,9 +110,10 @@ data class IntentPhraseBank(
 }
 
 /**
- * JSON-driven multilingual intent router across all 12 Indian languages + Hinglish.
- * Phrase files live in `app/src/main/assets/intents/<lang>.json` so native speakers
- * can review and edit commands without modifying Kotlin code.
+ * JSON-driven multilingual intent router across all 12 Indian languages + Hinglish,
+ * extended with hands-free voice app launch, available deliveries briefing,
+ * alternate route suggestions, high-pay/low-distance filtering, 3-milestone customer prompts,
+ * customer call handoff, and per-app shift closure.
  */
 class RiderIntentRouter(
     private val banksByCode: Map<String, IntentPhraseBank>
@@ -118,7 +130,6 @@ class RiderIntentRouter(
         val text = rawInput.trim()
         val lower = text.lowercase()
 
-        // Active banks: rider's selected language + English + Hinglish fallback
         val activeBanks = listOfNotNull(
             banksByCode[language.code],
             banksByCode["en"],
@@ -134,7 +145,7 @@ class RiderIntentRouter(
         // SOS always takes top priority regardless of state.
         if (longestMatchLength { it.sos } > 0) return RiderIntent.TriggerSos
 
-        // When Rider Bol just asked "Accept this order? Say yes or no", prioritize confirmation!
+        // When Rider Bol just asked for voice confirmation, prioritize yes/no!
         if (awaitingConfirmation) {
             val yesLen = longestMatchLength { it.confirmYes }
             val noLen = longestMatchLength { it.confirmNo }
@@ -143,14 +154,30 @@ class RiderIntentRouter(
             }
         }
 
-        // Gather all candidate matches and pick the longest (most specific) phrase match.
-        // This avoids substring collisions across agglutinative Indian languages
-        // (e.g., Tamil "எடுத்துவிட்டேன்" [picked up] vs "எடு" [accept]).
+        // High-precision multi-word rider workflow intents first
+        extractOpenAppQuery(lower)?.let { appQuery ->
+            return RiderIntent.OpenDeliveryApp(appQuery)
+        }
+
         val candidates = mutableListOf<Pair<Int, RiderIntent>>()
 
         fun addCandidate(length: Int, intent: RiderIntent) {
             if (length > 0) candidates.add(length to intent)
         }
+
+        fun addKeywordCandidate(keywords: List<String>, intent: RiderIntent, bonus: Int = 0) {
+            val len = keywords.filter { lower.contains(it) }.maxOfOrNull { it.length } ?: 0
+            if (len > 0) candidates.add((len + bonus) to intent)
+        }
+
+        addKeywordCandidate(availableDeliveriesKeywords, RiderIntent.TellAvailableDeliveries, bonus = 4)
+        addKeywordCandidate(alternateRouteKeywords, RiderIntent.SuggestAlternateRoute, bonus = 4)
+        addKeywordCandidate(highPriceLowDistanceKeywords, RiderIntent.FilterHighPriceLowDistance, bonus = 5)
+        addKeywordCandidate(arrivedRestaurantKeywords, RiderIntent.MilestoneArrivedRestaurant, bonus = 4)
+        addKeywordCandidate(leavingRestaurantKeywords, RiderIntent.MilestoneLeavingRestaurant, bonus = 4)
+        addKeywordCandidate(nearCustomerKeywords, RiderIntent.MilestoneNearCustomer, bonus = 4)
+        addKeywordCandidate(customerWantsSpeakKeywords, RiderIntent.CustomerWantsToSpeak, bonus = 5)
+        addKeywordCandidate(closeShiftKeywords, RiderIntent.CloseShiftSummary, bonus = 4)
 
         addCandidate(longestMatchLength { it.undo }, RiderIntent.UndoAction)
 
@@ -176,6 +203,9 @@ class RiderIntentRouter(
         addCandidate(longestMatchLength { it.preRidePlan }, RiderIntent.PreRidePlan)
         addCandidate(longestMatchLength { it.leavingHome }, RiderIntent.LeavingHomeBriefing)
         addCandidate(longestMatchLength { it.readBrief }, RiderIntent.ReadOrderBrief)
+
+        addKeywordCandidate(dailyAnalysisKeywords, RiderIntent.DailyAnalysis)
+        addKeywordCandidate(customerTranslateKeywords, RiderIntent.CustomerVoiceTranslate)
 
         val matchedAiSupportPrefix = activeBanks
             .flatMap { it.aiSupport }
@@ -213,6 +243,106 @@ class RiderIntentRouter(
     }
 
     companion object {
+        private val openAppPrefixes = listOf(
+            "open the ", "open ", "launch the ", "launch ", "start the ", "start ",
+            "switch to ", "go to ", "kholo ", "तेरे ", "ತೆರೆಯಿರಿ ", "திற "
+        )
+
+        private val knownDeliveryAppNames = listOf(
+            "zomato", "swiggy", "blinkit", "zepto", "loadshare", "porter",
+            "rapido", "uber", "ola", "dunzo", "shadowfax", "amazon", "flipkart",
+            "bigbasket", "deliveroo", "choice", "instamart", "borzo", "magicpin"
+        )
+
+        internal fun extractOpenAppQuery(lowerText: String): String? {
+            for (prefix in openAppPrefixes) {
+                val idx = lowerText.indexOf(prefix)
+                if (idx >= 0) {
+                    val after = lowerText.substring(idx + prefix.length).trim()
+                    if (after.isNotBlank() &&
+                        (knownDeliveryAppNames.any { after.contains(it) } ||
+                            after.contains("delivery") ||
+                            after.contains("partner") ||
+                            after.endsWith(" app"))
+                    ) {
+                        return after
+                    }
+                }
+            }
+            // Handle suffix style in Indian languages e.g., "zomato delivery app kholo" / "swiggy open karo"
+            if (lowerText.contains("kholo") || lowerText.contains("open karo") || lowerText.contains("open maadi") || lowerText.contains("ತೆರೆಯಿರಿ")) {
+                knownDeliveryAppNames.firstOrNull { lowerText.contains(it) }?.let { return it }
+            }
+            return null
+        }
+
+        private val availableDeliveriesKeywords = listOf(
+            "tell me about the deliveries", "tell me about deliveries", "available orders",
+            "available deliveries", "how many orders", "total orders available", "nearest order",
+            "near order", "orders near me", "current orders", "show available deliveries",
+            "kitne order", "nearest delivery", "ಯಾವ ಆರ್ಡರ್", "ಎಷ್ಟು ಆರ್ಡರ್"
+        )
+
+        private val alternateRouteKeywords = listOf(
+            "is there any other route", "any other route", "other route", "alternate route",
+            "alternative route", "another route", "shortcut route", "less traffic route",
+            "avoid traffic", "bypass traffic", "dusra rasta", "doosra rasta", "ಬೇರೆ ದಾರಿ", "ಬೇರೆ ರೂಟ್"
+        )
+
+        private val highPriceLowDistanceKeywords = listOf(
+            "high price order with low distance", "high price low distance", "high pay low distance",
+            "high price short distance", "high pay short distance", "best short order",
+            "more money less distance", "zyada paisa kam distance", "jyada paisa kam km",
+            "ಕಡಿಮೆ ದೂರ ಹೆಚ್ಚು ಹಣ", "ಹೆಚ್ಚು ಹಣ ಕಡಿಮೆ ದೂರ"
+        )
+
+        private val arrivedRestaurantKeywords = listOf(
+            "reached the hotel", "reached hotel", "reached restaurant", "at the hotel",
+            "at restaurant", "arrived at restaurant", "arrived at hotel", "taking parcel",
+            "hotel pahunch gaya", "restaurant pahunch gaya", "ಹೋಟೆಲ್ ತಲುಪಿದೆ"
+        )
+
+        private val leavingRestaurantKeywords = listOf(
+            "leaving from hotel", "leaving hotel", "leaving restaurant", "left the hotel",
+            "left restaurant", "departing hotel", "hotel se nikal", "ಹೋಟೆಲ್ ನಿಂದ ಹೊರಟೆ"
+        )
+
+        private val nearCustomerKeywords = listOf(
+            "near customer", "near your location", "reached customer location",
+            "near drop location", "arriving at customer", "almost at customer",
+            "customer ke paas", "ಕಸ್ಟಮರ್ ಹತ್ತಿರ"
+        )
+
+        private val customerWantsSpeakKeywords = listOf(
+            "customer wants to speak", "customer wants to talk", "transfer call",
+            "transfer the call", "connect customer call", "customer baat karna",
+            "ಕಸ್ಟಮರ್ ಮಾತನಾಡಬೇಕು"
+        )
+
+        private val closeShiftKeywords = listOf(
+            "close shift", "close my shift", "end shift", "end my shift", "finish shift",
+            "finish my shift", "close today", "close my day", "app wise profit",
+            "app breakdown", "each app calculation", "calculate per app", "per app calculation",
+            "shift finish", "shift band karo", "ಶಿಫ್ಟ್ ಮುಗಿಸಿ", "ದಿನದ ಲೆಕ್ಕ"
+        )
+
+        private val dailyAnalysisKeywords = listOf(
+            "what's today", "whats today", "what is today", "today's things", "todays things",
+            "today things", "today status", "today's status", "today analysis", "analyze today",
+            "analyse today", "daily analysis", "today update", "today report", "how is today",
+            "aaj kya hai", "aaj ka plan", "aaj ka status", "aaj ki report", "आज क्या है", "आज का प्लान",
+            "ivattu enu", "ivattina", "ಇವತ್ತು ಏನು", "ಇವತ್ತಿನ",
+            "inru enna", "இன்று என்ன",
+            "eroju emi", "ఈరోజు ఏమి",
+            "innu enthu", "ഇന്ന് എന്ത്"
+        )
+
+        private val customerTranslateKeywords = listOf(
+            "translate customer", "customer speaking", "listen customer", "listen to customer",
+            "customer language", "customer translate", "customer voice", "customer bolo",
+            "customer ko suno", "ಕಸ್ಟಮರ್ ಮಾತು", "ग्राहक की बात", "கஸ்டமர் பேச்சு"
+        )
+
         val supportedAssetFiles: List<String> =
             RiderLanguage.entries.map { it.code } + "hinglish"
 

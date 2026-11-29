@@ -2,45 +2,79 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Rider Bol "Helmet HUD" High-Contrast Palette
-// Built for instant glanceability on handlebar mounts in bright sun and night traffic.
-val SignalSaffron = Color(0xFFFF6B1A)
-val SignalSaffronLight = Color(0xFFFF934F)
-val SignalSaffronDark = Color(0xFFD64C00)
-val SaffronContainerDark = Color(0xFF3E1C0A)
-val SaffronContainerLight = Color(0xFFFFE5D4)
+// Rider Bol — Refined Daylight-First & Night-Shift Partner Design System
+// Crisp Alabaster Pearl canvas with elevated white cards, vibrant Partner Emerald accents,
+// Blinkit Sunlit Gold highlights, and Deep Slate Obsidian dark mode for night riders.
 
-val EmeraldGo = Color(0xFF00C875)
-val EmeraldGoDark = Color(0xFF009A58)
-val EmeraldContainerDark = Color(0xFF083222)
-val EmeraldContainerLight = Color(0xFFD3F9E6)
+// Signature Partner Green (Primary actions, Online status, Accept, Connected)
+val PartnerGreen = Color(0xFF0B8A24)
+val PartnerGreenBright = Color(0xFF22C55E)
+val PartnerGreenLight = Color(0xFF86EFAC)
+val PartnerGreenSoftBg = Color(0xFFE7F8EC)
+val PartnerGreenDarkBg = Color(0xFF0D2B18)
 
-val SkyPulse = Color(0xFF38BDF8)
-val SkyPulseDark = Color(0xFF0284C7)
-val SkyContainerDark = Color(0xFF0B2A3E)
-val SkyContainerLight = Color(0xFFD9F2FE)
+// Blinkit Signature Sunlit Yellow (Hero banners, brand warmth, friendly highlights)
+val BlinkitYellow = Color(0xFFF8CB46)
+val BlinkitYellowSoft = Color(0xFFFFF7D6)
+val BlinkitYellowBorder = Color(0xFFF2CF66)
+val BlinkitYellowInk = Color(0xFF1F1A08)
 
-val CrimsonBrake = Color(0xFFFF3B4E)
-val CrimsonBrakeDark = Color(0xFFD11F33)
-val CrimsonContainerDark = Color(0xFF3F1018)
-val CrimsonContainerLight = Color(0xFFFFDAD9)
+// Warm Amber (Caution, fuel/service tips, secondary highlights)
+val WarmAmber = Color(0xFFD97706)
+val WarmAmberBright = Color(0xFFF59E0B)
+val WarmAmberSoftBg = Color(0xFFFEF3C7)
+val WarmAmberDarkBg = Color(0xFF302006)
+val WarmAmberLightText = Color(0xFFFDE68A)
 
-val AmberCaution = Color(0xFFFFB703)
-val AmberContainerDark = Color(0xFF3A2905)
+// Clean Slate Blue (Route / Map / Voice Listening state)
+val RouteBlue = Color(0xFF2563EB)
+val RouteBlueBright = Color(0xFF3B82F6)
+val RouteBlueSoftBg = Color(0xFFEBF4FF)
+val RouteBlueOnSoft = Color(0xFF1D4ED8)
+val RouteBlueDarkBg = Color(0xFF0F264C)
+val RouteBlueLightText = Color(0xFFBFDBFE)
 
-// Dark Mode Surfaces (Default Rider Cockpit)
-val AsphaltDeep = Color(0xFF0B0E14)
-val AsphaltSurface = Color(0xFF131823)
-val CarbonCard = Color(0xFF1B2230)
-val CarbonElevated = Color(0xFF242D3F)
-val RoadOutline = Color(0xFF334155)
-val ChalkWhite = Color(0xFFF8FAFC)
-val ChalkMuted = Color(0xFFA8B5C8)
+// Vivid Sunlit Yellow (Voice Processing / AI Thinking state)
+val VoiceProcessingYellow = Color(0xFFEAB308)
+val VoiceProcessingYellowBright = Color(0xFFFACC15)
+val VoiceProcessingYellowSoftBg = Color(0xFFFEF9C3)
+val VoiceProcessingYellowOnCore = Color(0xFF1F1A08)
+val VoiceProcessingYellowOnSoft = Color(0xFF854D0E)
+val VoiceProcessingYellowDarkBg = Color(0xFF352804)
+val VoiceProcessingYellowLightText = Color(0xFFFEF08A)
 
-// Light Mode Surfaces (Daylight Mode)
-val DaylightBg = Color(0xFFF6F5F1)
-val DaylightSurface = Color(0xFFFFFFFF)
-val DaylightCard = Color(0xFFECEAE3)
-val InkDeep = Color(0xFF111827)
-val InkMuted = Color(0xFF4B5563)
-val DaylightOutline = Color(0xFFD1D5DB)
+// Crimson Red (Strictly SOS, Decline, Critical Errors)
+val CrimsonBrake = Color(0xFFDC2626)
+val CrimsonBrakeBright = Color(0xFFEF4444)
+val CrimsonContainerLight = Color(0xFFFEE2E2)
+val CrimsonContainerDark = Color(0xFF3C1217)
+
+// Light Mode Surfaces (Refined Alabaster Pearl Partner UI — crisp elevation & warmth)
+val DaylightCanvas = Color(0xFFF3F6F4)
+val DaylightWhite = Color(0xFFFFFFFF)
+val DaylightSubtle = Color(0xFFEDF2EF)
+val DaylightHighest = Color(0xFFE1E8E4)
+val InkPrimary = Color(0xFF0F172A)
+val InkSecondary = Color(0xFF475569)
+val HairlineLight = Color(0xFFE2E8F0)
+val BorderLight = Color(0xFFCBD5E1)
+
+// Dark Mode Surfaces (Deep Slate Obsidian Night-Shift — high legibility, zero glare)
+val NightCanvas = Color(0xFF0C1116)
+val NightSurface = Color(0xFF131922)
+val NightCard = Color(0xFF1A222D)
+val NightElevated = Color(0xFF222C3A)
+val NightBorder = Color(0xFF2F3B4C)
+val NightInk = Color(0xFFF8FAFC)
+val NightMuted = Color(0xFF94A3B8)
+
+// Legacy symbol aliases kept so all existing screens/charts stay source-compatible
+val ProCobalt = PartnerGreenBright
+val ProCobaltLight = PartnerGreenLight
+val ProCobaltDark = PartnerGreen
+val ProEmerald = PartnerGreenBright
+val ProEmeraldDark = PartnerGreen
+val SignalSaffron = PartnerGreen
+val EmeraldGo = PartnerGreen
+val SkyPulse = RouteBlue
+val PrecisionGold = WarmAmberBright

@@ -15,7 +15,8 @@ enum class FuelType(
     DIESEL("Diesel", "L", "km/L", minMileage = 10.0, maxMileage = 40.0, minTank = 10.0, maxTank = 80.0),
     CNG("CNG", "kg", "km/kg", minMileage = 14.0, maxMileage = 45.0, minTank = 4.0, maxTank = 20.0),
     LPG("LPG", "L", "km/L", minMileage = 10.0, maxMileage = 35.0, minTank = 5.0, maxTank = 45.0),
-    ELECTRIC("Electric", "kWh", "km/kWh", minMileage = 5.0, maxMileage = 45.0, minTank = 1.5, maxTank = 80.0);
+    ELECTRIC("Electric", "kWh", "km/kWh", minMileage = 5.0, maxMileage = 45.0, minTank = 1.5, maxTank = 80.0),
+    NONE("No Fuel (Pedal)", "km", "km", minMileage = 1.0, maxMileage = 999.0, minTank = 1.0, maxTank = 999.0);
 
     fun clampMileage(value: Double): Double = value.coerceIn(minMileage, maxMileage)
     fun clampTank(value: Double): Double = value.coerceIn(minTank, maxTank)
@@ -55,6 +56,12 @@ enum class VehicleMode(
         allowedFuels = listOf(FuelType.PETROL, FuelType.DIESEL, FuelType.CNG, FuelType.LPG, FuelType.ELECTRIC),
         defaultMileage = 18.0,
         defaultTankCapacity = 37.0
+    ),
+    CYCLE(
+        label = "Cycle",
+        allowedFuels = listOf(FuelType.NONE),
+        defaultMileage = 100.0,
+        defaultTankCapacity = 100.0
     );
 
     fun isFuelAllowed(fuel: FuelType): Boolean = fuel in allowedFuels
@@ -132,6 +139,7 @@ data class CityFuelRates(
         FuelType.CNG -> cng
         FuelType.LPG -> lpg
         FuelType.ELECTRIC -> electric
+        FuelType.NONE -> 0.0
     }
 }
 

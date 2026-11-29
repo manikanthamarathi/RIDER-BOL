@@ -1,0 +1,303 @@
+{
+  "entities": {
+    "RiderCloudProfile": {
+      "title": "RiderCloudProfile",
+      "description": "Authenticated delivery partner profile, language, vehicle, and connected delivery apps.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the signed-in rider."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Rider display name."
+        },
+        "cityName": {
+          "type": "string",
+          "description": "Selected Indian city for fuel pricing and weather."
+        },
+        "languageCode": {
+          "type": "string",
+          "description": "Preferred ISO language code for voice co-pilot."
+        },
+        "assistantName": {
+          "type": "string",
+          "description": "Wake word / assistant name (defaults to Rider Bol)."
+        },
+        "vehicleMode": {
+          "type": "string",
+          "enum": ["BIKE", "SCOOTER", "EV_SCOOTER", "CYCLE"],
+          "description": "Vehicle category."
+        },
+        "fuelType": {
+          "type": "string",
+          "enum": ["PETROL", "ELECTRIC", "CNG", "NONE"],
+          "description": "Fuel type."
+        },
+        "mileageKmPerUnit": {
+          "type": "number",
+          "description": "Vehicle mileage per fuel unit."
+        },
+        "currentFuelPercent": {
+          "type": "integer",
+          "description": "Current remaining fuel percentage (0-100)."
+        },
+        "selectedPackagesCsv": {
+          "type": "string",
+          "description": "Comma-separated package names of connected delivery apps."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "cityName",
+        "languageCode",
+        "assistantName",
+        "vehicleMode",
+        "fuelType",
+        "mileageKmPerUnit",
+        "currentFuelPercent",
+        "selectedPackagesCsv",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudOrderRecord": {
+      "title": "CloudOrderRecord",
+      "description": "Delivery order record synced per authenticated rider for shift analytics and profit calculation.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "platformName": {
+          "type": "string",
+          "description": "Delivery app name (e.g., Zomato, Swiggy, Blinkit, Zepto, LoadShare)."
+        },
+        "packageName": {
+          "type": "string",
+          "description": "Android package name of the delivery app."
+        },
+        "restaurantName": {
+          "type": "string",
+          "description": "Pickup restaurant or store name."
+        },
+        "pickupArea": {
+          "type": "string",
+          "description": "Pickup area label."
+        },
+        "dropArea": {
+          "type": "string",
+          "description": "Drop area label."
+        },
+        "distanceKm": {
+          "type": "number",
+          "description": "Total order distance in kilometers."
+        },
+        "estimatedMinutes": {
+          "type": "integer",
+          "description": "Estimated delivery time in minutes."
+        },
+        "trafficLevel": {
+          "type": "string",
+          "enum": ["Light", "Moderate", "Heavy"],
+          "description": "Road traffic classification."
+        },
+        "grossPayInr": {
+          "type": "number",
+          "description": "Gross payout in INR."
+        },
+        "fuelCostInr": {
+          "type": "number",
+          "description": "Calculated fuel cost in INR."
+        },
+        "netPayInr": {
+          "type": "number",
+          "description": "Net profit in INR."
+        },
+        "competingRidersCount": {
+          "type": "integer",
+          "description": "Estimated nearby competing riders."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["INCOMING", "ACCEPTED", "PICKED_UP", "DELIVERED", "DECLINED"],
+          "description": "Order lifecycle status."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "platformName",
+        "packageName",
+        "restaurantName",
+        "pickupArea",
+        "dropArea",
+        "distanceKm",
+        "estimatedMinutes",
+        "trafficLevel",
+        "grossPayInr",
+        "fuelCostInr",
+        "netPayInr",
+        "competingRidersCount",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudShiftReport": {
+      "title": "CloudShiftReport",
+      "description": "Saved end-of-shift closure report dividing earnings, km, and fuel by each delivery app.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "deliveriesDone": {
+          "type": "integer",
+          "description": "Completed deliveries in this shift."
+        },
+        "declinedCount": {
+          "type": "integer",
+          "description": "Declined deliveries in this shift."
+        },
+        "totalDistanceKm": {
+          "type": "number",
+          "description": "Total kilometers ridden."
+        },
+        "totalGrossInr": {
+          "type": "number",
+          "description": "Total gross payout across apps."
+        },
+        "totalFuelCostInr": {
+          "type": "number",
+          "description": "Total fuel cost across apps."
+        },
+        "totalNetProfitInr": {
+          "type": "number",
+          "description": "Total net profit after fuel and losses."
+        },
+        "totalLossInr": {
+          "type": "number",
+          "description": "Logged shift losses or wrong-fill deductions."
+        },
+        "remainingFuelPercent": {
+          "type": "integer",
+          "description": "Fuel left in tank at shift close (0-100)."
+        },
+        "remainingRangeKm": {
+          "type": "integer",
+          "description": "Estimated remaining vehicle range in km at shift close."
+        },
+        "appBreakdownSummary": {
+          "type": "string",
+          "description": "Structured human-readable per-app earnings summary."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "deliveriesDone",
+        "declinedCount",
+        "totalDistanceKm",
+        "totalGrossInr",
+        "totalFuelCostInr",
+        "totalNetProfitInr",
+        "totalLossInr",
+        "remainingFuelPercent",
+        "remainingRangeKm",
+        "appBreakdownSummary",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudChatTurn": {
+      "title": "CloudChatTurn",
+      "description": "Persisted multi-turn Gemini co-pilot message for the authenticated rider.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "model"],
+          "description": "Conversation speaker role."
+        },
+        "text": {
+          "type": "string",
+          "description": "Sanitized conversation message text."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "role",
+        "text",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/RiderCloudProfile"
+      },
+      "description": "Authenticated rider profile document scoped strictly to the owner UID."
+    },
+    "/users/{userId}/orders/{orderId}": {
+      "schema": {
+        "$ref": "#/entities/CloudOrderRecord"
+      },
+      "description": "User-scoped delivery order records with profit, fuel, and status lifecycle."
+    },
+    "/users/{userId}/shiftReports/{reportId}": {
+      "schema": {
+        "$ref": "#/entities/CloudShiftReport"
+      },
+      "description": "User-scoped end-of-shift closure reports with per-app breakdowns and remaining fuel."
+    },
+    "/users/{userId}/chatTurns/{turnId}": {
+      "schema": {
+        "$ref": "#/entities/CloudChatTurn"
+      },
+      "description": "User-scoped multi-turn Gemini co-pilot history."
+    }
+  }
+}

@@ -1,16 +1,22 @@
 package com.example.connector
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.core.content.ContextCompat
 import com.example.connector.adapters.AdapterRegistry
 import com.example.connector.adapters.RawScreenSnapshot
 import com.example.core.RiderAppsCatalog
+import com.example.core.RiderLanguage
 import com.example.data.InspectorLogEntity
 import com.example.data.RiderDatabase
 import com.example.data.RiderRepository
+import com.example.overlay.FloatingCopilotOverlayService
+import com.example.voice.VoiceForegroundService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -26,6 +32,7 @@ class RiderAccessibilityService : AccessibilityService() {
     private var lastSnapshotTimestamp = 0L
     private var lastParsedSignature: String = ""
     private var lastParsedAtMillis: Long = 0L
+    private var currentForegroundPkg: String = ""
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -45,6 +52,21 @@ class RiderAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val pkg = event?.packageName?.toString() ?: return
         val monitored = ConnectorRuntimeBridge.monitoredPackages.value
+
+        // Detect when rider enters or leaves a connected delivery app to show/hide the floating HUD automatically.
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && pkg != currentForegroundPkg) {
+            val isSystemUi = pkg == "com.android.systemui" || pkg.contains("inputmethod")
+            if (!isSystemUi) {
+                currentForegroundPkg = pkg
+                if (pkg in monitored) {
+                    activateFloatingHudForDeliveryApp(pkg)
+                } else if (pkg != packageName) {
+                    ConnectorRuntimeBridge.setActiveDeliveryApp(null)
+                    FloatingCopilotOverlayService.hide(applicationContext)
+                }
+            }
+        }
+
         // Strictly ignore all non-ticked apps (banking, UPI, SMS, personal apps).
         if (pkg !in monitored) return
 
@@ -93,10 +115,17 @@ class RiderAccessibilityService : AccessibilityService() {
                     )
                 }
 
-                // Automatically parse visible order screens using the app's verified JSON rule set.
-                // Unverified apps ("needs_inspector_log") safely return null without inventing UI IDs.
+                // Automatically parse visible order screens using verified JSON rules,
+                // falling back to IndianOfferParser for monitored LoadShare/Zomato/Swiggy/Zepto/Blinkit/Porter/Rapido offers.
                 val adapter = adapterRegistry.resolveForPackage(pkg, isSimulatedSample = false)
                 val parsed = adapter.parseOrder(snapshot, profile)
+                    ?: IndianOfferParser.parseOffer(
+                        packageName = pkg,
+                        title = appLabel,
+                        lines = snapshot.visibleTexts
+                    )?.let { offer ->
+                        IndianOfferParser.toOrderRecord(offer, profile, fallbackAppLabel = appLabel)
+                    }
                 if (parsed != null) {
                     val signature = "${parsed.packageName}|${parsed.restaurantName}|${parsed.grossPayInr}|${parsed.distanceKm}"
                     val currentTime = System.currentTimeMillis()
@@ -113,12 +142,52 @@ class RiderAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun activateFloatingHudForDeliveryApp(pkg: String) {
+        serviceScope.launch {
+            try {
+                val repo = RiderRepository(RiderDatabase.getInstance(applicationContext))
+                val profile = repo.ensureDefaultProfile()
+                val customApps = RiderRepository.parseCustomApps(profile.customAppsSerialized)
+                val appLabel = RiderAppsCatalog.labelForPackage(pkg, customApps)
+                val wakeName = profile.assistantName.ifBlank { "Rider Bol" }
+                ConnectorRuntimeBridge.setActiveDeliveryApp(appLabel, pkg)
+
+                // Show sleek floating HUD bar directly over the connected delivery app with its real icon
+                FloatingCopilotOverlayService.showForDeliveryApp(
+                    context = applicationContext,
+                    appLabel = appLabel,
+                    assistantName = wakeName,
+                    statusLine = "Say \"$wakeName\" — hands-free ready",
+                    appPackageName = pkg
+                )
+
+                // Auto-start zero-touch wake-word mic if microphone permission is granted
+                val hasMic = ContextCompat.checkSelfPermission(
+                    applicationContext,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                if (hasMic && profile.wakeWordEnabled && !VoiceForegroundService.isRunning.value) {
+                    VoiceForegroundService.start(
+                        context = applicationContext,
+                        language = RiderLanguage.fromCode(profile.languageCode),
+                        assistantName = wakeName,
+                        wakeWordEnabled = true
+                    )
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not activate floating HUD for $pkg", e)
+            }
+        }
+    }
+
     override fun onInterrupt() {
         ConnectorRuntimeBridge.updateLastSummary("Accessibility connector interrupted")
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        FloatingCopilotOverlayService.hide(applicationContext)
+        ConnectorRuntimeBridge.setActiveDeliveryApp(null)
         ConnectorRuntimeBridge.accessibilityRuleExecutor = null
         ConnectorRuntimeBridge.accessibilityChatSender = null
         ConnectorRuntimeBridge.accessibilityChatReader = null
@@ -130,37 +199,13 @@ class RiderAccessibilityService : AccessibilityService() {
         candidateLabels: List<String>,
         candidateViewIds: List<String>
     ): ActionDispatchResult {
-        val root = rootInActiveWindow ?: return ActionDispatchResult(
-            dispatchedViaAccessibility = false,
-            buttonNotFound = true,
-            message = "Could not find an active delivery app screen. Please tap ${action.displayLabel} when safe."
+        return AccessibilityActionHelper.safeClickMatchingNode(
+            root = rootInActiveWindow,
+            allowedPackages = ConnectorRuntimeBridge.monitoredPackages.value,
+            actionLabel = action.displayLabel,
+            candidateLabels = candidateLabels,
+            candidateViewIds = candidateViewIds
         )
-        val pkg = root.packageName?.toString().orEmpty()
-        if (pkg !in ConnectorRuntimeBridge.monitoredPackages.value) {
-            return ActionDispatchResult(
-                dispatchedViaAccessibility = false,
-                buttonNotFound = true,
-                message = "Current screen is not a ticked delivery app — could not tap ${action.displayLabel}. Please tap it manually."
-            )
-        }
-
-        val matchingNode = findClickableNodeMatching(root, candidateLabels, candidateViewIds)
-        return if (matchingNode != null && matchingNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-            val clickedLabel = matchingNode.text?.toString()
-                ?: matchingNode.contentDescription?.toString()
-                ?: action.displayLabel
-            ActionDispatchResult(
-                dispatchedViaAccessibility = true,
-                buttonNotFound = false,
-                message = "Pressed '$clickedLabel' in the delivery app."
-            )
-        } else {
-            ActionDispatchResult(
-                dispatchedViaAccessibility = false,
-                buttonNotFound = true,
-                message = "Could not find the ${action.displayLabel} button on screen. Please tap it manually when safe."
-            )
-        }
     }
 
     private fun fillAndSendChatOnScreen(
@@ -168,42 +213,13 @@ class RiderAccessibilityService : AccessibilityService() {
         sendLabels: List<String>,
         sendViewIds: List<String>
     ): ActionDispatchResult {
-        val root = rootInActiveWindow ?: return ActionDispatchResult(
-            dispatchedViaAccessibility = false,
-            buttonNotFound = true,
-            message = "Chat screen not open — please tap Chat in the delivery app and send manually."
+        return AccessibilityActionHelper.safeTypeAndSendChat(
+            root = rootInActiveWindow,
+            allowedPackages = ConnectorRuntimeBridge.monitoredPackages.value,
+            messageText = text,
+            sendLabels = sendLabels,
+            sendViewIds = sendViewIds
         )
-        val pkg = root.packageName?.toString().orEmpty()
-        if (pkg !in ConnectorRuntimeBridge.monitoredPackages.value) {
-            return ActionDispatchResult(
-                dispatchedViaAccessibility = false,
-                buttonNotFound = true,
-                message = "Delivery app chat is not in foreground. Please open chat and tap Send."
-            )
-        }
-        val editable = findEditableNode(root) ?: return ActionDispatchResult(
-            dispatchedViaAccessibility = false,
-            buttonNotFound = true,
-            message = "Could not find the chat input box on screen. Please tap Chat in the delivery app."
-        )
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-        }
-        editable.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-        val sendNode = findClickableNodeMatching(root, sendLabels, sendViewIds)
-        return if (sendNode != null && sendNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-            ActionDispatchResult(
-                dispatchedViaAccessibility = true,
-                buttonNotFound = false,
-                message = "Sent message through delivery app chat."
-            )
-        } else {
-            ActionDispatchResult(
-                dispatchedViaAccessibility = false,
-                buttonNotFound = true,
-                message = "Typed message into chat, but could not find the Send button. Please tap Send."
-            )
-        }
     }
 
     private fun readLastVisibleChatText(): String? {

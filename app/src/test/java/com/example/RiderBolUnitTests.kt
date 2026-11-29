@@ -2,6 +2,12 @@ package com.example
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.example.connector.CachedNotificationAction
+import com.example.connector.IndianDeliveryPlatform
+import com.example.connector.IndianOfferParser
+import com.example.connector.LiveNavigationHelper
+import com.example.connector.RiderAppAction
+import com.example.connector.Tier1NotificationActionHelper
 import com.example.connector.adapters.ActionRule
 import com.example.connector.adapters.AdapterRegistry
 import com.example.connector.adapters.AdapterRuleSet
@@ -25,15 +31,28 @@ import com.example.core.RiderLanguage
 import com.example.core.VehicleEconomics
 import com.example.core.VehicleHealthEngine
 import com.example.core.VehicleMode
+import com.example.data.DailyEarningsSummary
 import com.example.data.InspectorLogEntity
 import com.example.data.OrderRecordEntity
 import com.example.data.OrderStatus
 import com.example.data.RiderProfileEntity
 import com.example.data.RiderRepository
+import com.example.earnings.RideProfitCalculator
+import com.example.earnings.RiderSupportTicket
+import com.example.earnings.SupportTicketCategory
+import com.example.orderbrief.FuelWarningLevel
+import com.example.orderbrief.MultiOrderAndShiftLedger
+import com.example.orderbrief.OrderRankingStrategy
+import com.example.orderbrief.RideLifecycleManager
+import com.example.orderbrief.RideStage
+import com.example.orderbrief.ShiftLossEntry
 import com.example.routing.GeoPointData
 import com.example.routing.OsrmRouteProvider
 import com.example.telemetry.BatteryTelemetry
+import com.example.telemetry.WeatherSnapshot
+import com.example.voice.GeminiFallbackClient
 import com.example.voice.IntentPhraseBank
+import com.example.voice.RiderAiService
 import com.example.voice.RiderIntent
 import com.example.voice.RiderIntentRouter
 import com.example.voice.WakeWordMatchResult
@@ -544,25 +563,36 @@ class RiderBolUnitTests {
         assertTrue(offline.trafficDisplayLabel.contains("estimated", ignoreCase = true))
     }
 
-    // 11. Zero-touch Wake-Word Matcher detects assistant name, regional scripts, and inline Accept/Decline commands
+    // 11. Zero-touch Wake-Word Matcher detects Rider Bol default, custom user names, regional scripts, and daily analysis intents
     @Test
     fun wakeWordMatcher_detectsAssistantNameAndExtractsInlineCommands() {
-        val wakeOnly = WakeWordMatcher.match("Hey Diya", "Diya")
-        assertTrue("Expected WakeOnly for 'Hey Diya'", wakeOnly is WakeWordMatchResult.WakeOnly)
+        val wakeOnly = WakeWordMatcher.match("Hey Rider Bol", WakeWordMatcher.DEFAULT_WAKE_NAME)
+        assertTrue("Expected WakeOnly for 'Hey Rider Bol'", wakeOnly is WakeWordMatchResult.WakeOnly)
 
-        val inlineAccept = WakeWordMatcher.match("Hey Diya accept order", "Diya")
-        assertTrue("Expected WakeWithCommand for inline accept", inlineAccept is WakeWordMatchResult.WakeWithCommand)
-        assertEquals("accept order", (inlineAccept as WakeWordMatchResult.WakeWithCommand).strippedCommand)
+        val inlineToday = WakeWordMatcher.match("Rider Bol what's today's things", WakeWordMatcher.DEFAULT_WAKE_NAME)
+        assertTrue("Expected WakeWithCommand for inline daily query", inlineToday is WakeWordMatchResult.WakeWithCommand)
+        assertEquals("what's today's things", (inlineToday as WakeWordMatchResult.WakeWithCommand).strippedCommand)
 
-        val kannadaWake = WakeWordMatcher.match("ದಿಯಾ ಓದು", "Diya")
-        assertTrue("Expected Kannada script wake match", kannadaWake is WakeWordMatchResult.WakeWithCommand)
+        val kannadaWake = WakeWordMatcher.match("ರೈಡರ್ ಬೋಲ್ ಓದು", WakeWordMatcher.DEFAULT_WAKE_NAME)
+        assertTrue("Expected Kannada script wake match for Rider Bol", kannadaWake is WakeWordMatchResult.WakeWithCommand)
 
-        val universalFallback = WakeWordMatcher.match("Rider Bol decline", "Kavya")
+        val customUserWake = WakeWordMatcher.match("Hey Buddy accept order", "Buddy")
+        assertTrue("Custom user-chosen wake name must match", customUserWake is WakeWordMatchResult.WakeWithCommand)
+        assertEquals("accept order", (customUserWake as WakeWordMatchResult.WakeWithCommand).strippedCommand)
+
+        val universalFallback = WakeWordMatcher.match("Rider Bol decline", "Buddy")
         assertTrue("Universal Rider Bol wake must always match", universalFallback is WakeWordMatchResult.WakeWithCommand)
         assertEquals("decline", (universalFallback as WakeWordMatchResult.WakeWithCommand).strippedCommand)
 
-        val ambientNoise = WakeWordMatcher.match("traffic is heavy near silk board", "Diya")
+        val ambientNoise = WakeWordMatcher.match("traffic is heavy near silk board", WakeWordMatcher.DEFAULT_WAKE_NAME)
         assertEquals(WakeWordMatchResult.NoWakeMatch, ambientNoise)
+
+        // Daily Analysis & Live Customer Voice Translation intents route accurately across languages
+        val router = RiderIntentRouter.fromAssets(context)
+        assertEquals(RiderIntent.DailyAnalysis, router.parse("what's today's things", RiderLanguage.ENGLISH))
+        assertEquals(RiderIntent.DailyAnalysis, router.parse("aaj kya hai", RiderLanguage.HINDI))
+        assertEquals(RiderIntent.DailyAnalysis, router.parse("ivattu enu", RiderLanguage.KANNADA))
+        assertEquals(RiderIntent.CustomerVoiceTranslate, router.parse("translate customer", RiderLanguage.ENGLISH))
     }
 
     // 12. Vehicle Health Engine evaluates healthy, service-due, and EV battery telemetry accurately
@@ -608,7 +638,7 @@ class RiderBolUnitTests {
         val noFalseOk = CustomerMessageClassifier.classify("I booked this for dinner")
         assertEquals(CustomerMessageCategory.GENERAL, noFalseOk.category)
 
-        val profile = RiderProfileEntity(assistantName = "Diya")
+        val profile = RiderProfileEntity(assistantName = WakeWordMatcher.DEFAULT_WAKE_NAME)
         val health = VehicleHealthEngine.evaluate(profile)
         val lowBatteryPlan = SituationPlanner.evaluate(
             profile = profile,
@@ -619,5 +649,332 @@ class RiderBolUnitTests {
         )
         assertEquals(SituationSeverity.CRITICAL, lowBatteryPlan.severity)
         assertTrue(lowBatteryPlan.headline.contains("Low Battery"))
+    }
+
+    // 14. Structured AI Shift Coach JSON parser, range clamping, and offline fallback prioritization
+    @Test
+    fun shiftCoach_parsesStructuredJsonClampsBoundsAndBuildsOfflineFallback() {
+        val profile = RiderProfileEntity(
+            cityName = "Bengaluru",
+            autoAcceptMinNetPayInr = 55.0
+        )
+        val earnings = DailyEarningsSummary(
+            completedCount = 5,
+            declinedCount = 1,
+            totalGrossInr = 450.0,
+            totalFuelInr = 70.0,
+            totalNetInr = 380.0,
+            totalDistanceKm = 25.0,
+            totalMinutes = 90
+        )
+        val healthyBattery = BatteryTelemetry(levelPercent = 76, isCharging = false, temperatureCelsius = 33f)
+
+        val normalFallback = RiderAiService.buildOfflineShiftCoachFallback(
+            earnings = earnings,
+            profile = profile,
+            battery = healthyBattery,
+            weather = null,
+            rangeKm = 120
+        )
+        assertTrue(normalFallback.isOfflineFallback)
+        assertEquals(55, normalFallback.recommendedMinNetPayInr)
+        assertTrue(normalFallback.estimatedHourlyInr in 140..480)
+        assertTrue(normalFallback.headline.contains("₹55"))
+
+        val lowBatteryFallback = RiderAiService.buildOfflineShiftCoachFallback(
+            earnings = earnings,
+            profile = profile,
+            battery = BatteryTelemetry(levelPercent = 12, isCharging = false, temperatureCelsius = 35f),
+            weather = null,
+            rangeKm = 120
+        )
+        assertTrue(lowBatteryFallback.headline.contains("Charge phone", ignoreCase = true))
+
+        val lowFuelFallback = RiderAiService.buildOfflineShiftCoachFallback(
+            earnings = earnings,
+            profile = profile,
+            battery = healthyBattery,
+            weather = null,
+            rangeKm = 20
+        )
+        assertTrue(lowFuelFallback.headline.contains("fuel", ignoreCase = true))
+
+        val weatherFallback = RiderAiService.buildOfflineShiftCoachFallback(
+            earnings = earnings,
+            profile = profile,
+            battery = healthyBattery,
+            weather = WeatherSnapshot(
+                temperatureC = 27.0,
+                rainMm = 6.5,
+                windKmh = 18.0,
+                conditionLabel = "Heavy Rain",
+                alertMessage = "Heavy rain alert in Bengaluru.",
+                isLive = true
+            ),
+            rangeKm = 120
+        )
+        assertTrue(weatherFallback.headline.contains("weather", ignoreCase = true))
+
+        // Valid JSON parses cleanly and marks isOfflineFallback = false
+        val validJson = """
+            {
+              "headline": "Focus on lunch rush clusters",
+              "bestNextAction": "Wait near Indiranagar 100ft Rd for short 2-3 km orders.",
+              "recommendedMinNetPayInr": 62,
+              "estimatedHourlyInr": 290,
+              "spokenCoaching": "Stay near Indiranagar for quick high-net lunch orders."
+            }
+        """.trimIndent()
+        val parsed = RiderAiService.parseShiftCoachJson(validJson, normalFallback)
+        assertFalse(parsed.isOfflineFallback)
+        assertEquals("Focus on lunch rush clusters", parsed.headline)
+        assertEquals(62, parsed.recommendedMinNetPayInr)
+        assertEquals(290, parsed.estimatedHourlyInr)
+
+        // Blank fields fall back safely and out-of-range numbers clamp within safe bounds
+        val noisyJson = """
+            {
+              "headline": "",
+              "bestNextAction": "   ",
+              "recommendedMinNetPayInr": 9999,
+              "estimatedHourlyInr": 12,
+              "spokenCoaching": ""
+            }
+        """.trimIndent()
+        val clamped = RiderAiService.parseShiftCoachJson(noisyJson, normalFallback)
+        assertEquals(normalFallback.headline, clamped.headline)
+        assertEquals(normalFallback.bestNextAction, clamped.bestNextAction)
+        assertEquals(500, clamped.recommendedMinNetPayInr)
+        assertEquals(80, clamped.estimatedHourlyInr)
+        assertEquals(normalFallback.spokenCoaching, clamped.spokenCoaching)
+    }
+
+    // 15. IndianOfferParser across LoadShare (meters), Zomato, Blinkit, Porter + PII redaction
+    @Test
+    fun indianOfferParser_parsesLoadShareMetersAndIndianAppsWithPiiStripping() {
+        val loadShareOffer = IndianOfferParser.parseOffer(
+            packageName = "com.loadshare.deliveryapp",
+            title = "New Order Request",
+            lines = listOf(
+                "FreshMart Hub",
+                "Pickup: Indiranagar Dark Store",
+                "Drop: Koramangala, Customer: Ravi 9876543210",
+                "₹62 payout · 1800 m · 14 mins"
+            )
+        )
+        assertTrue("Expected parsed LoadShare offer", loadShareOffer != null)
+        assertEquals(IndianDeliveryPlatform.LOADSHARE, loadShareOffer!!.platform)
+        assertEquals(62.0, loadShareOffer.grossPayInr, 0.01)
+        assertEquals(1.8, loadShareOffer.distanceKm, 0.05)
+        assertEquals(14, loadShareOffer.estimatedMinutes)
+        assertFalse("Phone leaked in dropArea", loadShareOffer.dropArea.contains("9876543210"))
+
+        val blinkitOffer = IndianOfferParser.parseOffer(
+            packageName = "com.grofers.rider",
+            title = "Delivery Offer",
+            lines = listOf("Blinkit HSR Store", "1.2 km + 2.3 km", "Rs. 74")
+        )
+        assertTrue("Expected parsed Blinkit offer", blinkitOffer != null)
+        assertEquals(IndianDeliveryPlatform.BLINKIT, blinkitOffer!!.platform)
+        assertEquals(3.5, blinkitOffer.distanceKm, 0.05)
+        assertEquals(74.0, blinkitOffer.grossPayInr, 0.01)
+
+        // Non-offer chat message must return null
+        val chatOnly = IndianOfferParser.parseOffer(
+            packageName = "com.whatsapp",
+            title = "Mom",
+            lines = listOf("Come home for dinner")
+        )
+        assertNull(chatOnly)
+    }
+
+    // 16. MultiOrderAndShiftLedger: 4 ranking strategies, pre-accept fuel warnings, and shift ledger
+    @Test
+    fun multiOrderAndShiftLedger_ranksOrdersChecksFuelRangeAndBuildsLedger() {
+        val bikeProfile = RiderProfileEntity(
+            vehicleMode = VehicleMode.BIKE.name,
+            fuelType = FuelType.PETROL.name,
+            tankCapacityUnits = 10.0,
+            currentFuelPercent = 5, // 0.5 L * 40 km/L = 20 km range
+            mileageKmPerUnit = 40.0,
+            fuelPricePerUnit = 100.0
+        )
+
+        // 18 km trip needs 24.3 km with 1.35x buffer > 20 km remaining -> INSUFFICIENT_RANGE
+        val lowFuelWarn = MultiOrderAndShiftLedger.evaluatePreAcceptFuelWarning(18.0, bikeProfile)
+        assertEquals(FuelWarningLevel.INSUFFICIENT_RANGE, lowFuelWarn.level)
+        assertTrue(lowFuelWarn.spokenWarning.contains("Fuel warning", ignoreCase = true))
+
+        // 5 km trip leaves 15 km (< 20 km) -> TIGHT_REFUEL_AFTER
+        val tightWarn = MultiOrderAndShiftLedger.evaluatePreAcceptFuelWarning(5.0, bikeProfile)
+        assertEquals(FuelWarningLevel.TIGHT_REFUEL_AFTER, tightWarn.level)
+
+        // Cycle mode always SAFE with ₹0 fuel
+        val cycleProfile = bikeProfile.copy(vehicleMode = VehicleMode.CYCLE.name, fuelType = FuelType.NONE.name)
+        val cycleWarn = MultiOrderAndShiftLedger.evaluatePreAcceptFuelWarning(15.0, cycleProfile)
+        assertEquals(FuelWarningLevel.SAFE, cycleWarn.level)
+        assertEquals("", cycleWarn.spokenWarning)
+
+        fun offer(id: Long, name: String, gross: Double, dist: Double, mins: Int) = OrderRecordEntity(
+            id = id,
+            platformName = "Zomato",
+            packageName = "com.zomato.delivery",
+            restaurantName = name,
+            pickupArea = "A",
+            dropArea = "B",
+            distanceKm = dist,
+            estimatedMinutes = mins,
+            trafficLevel = "Light",
+            restaurantsOnRoute = "",
+            grossPayInr = gross,
+            fuelCostInr = dist * 2.5,
+            netPayInr = gross - dist * 2.5,
+            competingRidersCount = 1,
+            status = OrderStatus.INCOMING.name
+        )
+
+        val offers = listOf(
+            offer(1, "FarLowRate", gross = 90.0, dist = 9.0, mins = 30),
+            offer(2, "ShortHighRate", gross = 70.0, dist = 2.0, mins = 12),
+            offer(3, "MidRoute", gross = 80.0, dist = 4.0, mins = 18)
+        )
+        val fullTankBike = bikeProfile.copy(currentFuelPercent = 60)
+
+        assertEquals("ShortHighRate", MultiOrderAndShiftLedger.rankOffers(offers, OrderRankingStrategy.BEST_PROFIT, fullTankBike).first().order.restaurantName)
+        assertEquals("ShortHighRate", MultiOrderAndShiftLedger.rankOffers(offers, OrderRankingStrategy.NEAREST, fullTankBike).first().order.restaurantName)
+        assertEquals("FarLowRate", MultiOrderAndShiftLedger.rankOffers(offers, OrderRankingStrategy.FARTHEST, fullTankBike).first().order.restaurantName)
+        assertEquals("ShortHighRate", MultiOrderAndShiftLedger.rankOffers(offers, OrderRankingStrategy.LINEAR, fullTankBike).first().order.restaurantName)
+
+        // Shift ledger report tracks deliveries, net profit, logged losses & wrong fills
+        val deliveredOrders = listOf(
+            offer(10, "Store 1", gross = 80.0, dist = 4.0, mins = 15).copy(status = OrderStatus.DELIVERED.name),
+            offer(11, "Store 2", gross = 100.0, dist = 4.0, mins = 18).copy(status = OrderStatus.DELIVERED.name),
+            offer(12, "Skipped", gross = 40.0, dist = 5.0, mins = 20).copy(status = OrderStatus.DECLINED.name)
+        )
+        val losses = listOf(
+            ShiftLossEntry(platformName = "LoadShare", reason = "Wrong item", amountInr = 45.0, isWrongFill = true)
+        )
+        val report = MultiOrderAndShiftLedger.buildShiftLedgerReport(deliveredOrders, losses)
+        assertEquals(2, report.deliveriesDone)
+        assertEquals(1, report.declinedCount)
+        assertEquals(160.0, report.totalNetProfitInr, 0.01)
+        assertEquals(45.0, report.totalLossInr, 0.01)
+        assertEquals(115.0, report.netAfterLossesInr, 0.01)
+        assertEquals(1, report.wrongFillsCount)
+        assertTrue(report.buildSpokenSummary(RiderLanguage.KANNADA).contains("2"))
+    }
+
+    // 17. RideLifecycleManager 7-stage derivation & localized Kannada/Hindi/English profit briefs
+    @Test
+    fun rideLifecycleManager_derivesStagesAndLocalizedProfitBriefs() {
+        val profile = RiderProfileEntity(vehicleMode = VehicleMode.BIKE.name, currentFuelPercent = 65)
+        val incoming = OrderRecordEntity(
+            id = 42,
+            platformName = "LoadShare",
+            packageName = "com.loadshare.deliveryapp",
+            restaurantName = "Empire Foods",
+            pickupArea = "Koramangala",
+            dropArea = "HSR Layout",
+            distanceKm = 3.5,
+            estimatedMinutes = 16,
+            trafficLevel = "Moderate",
+            restaurantsOnRoute = "",
+            grossPayInr = 78.0,
+            fuelCostInr = 8.0,
+            netPayInr = 70.0,
+            competingRidersCount = 2,
+            status = OrderStatus.INCOMING.name
+        )
+
+        assertEquals(RideStage.LAUNCH_APP, RideLifecycleManager.deriveStage(null))
+        assertEquals(RideStage.PROFIT_BRIEF, RideLifecycleManager.deriveStage(incoming, isBriefSpoken = false))
+        assertEquals(RideStage.ACCEPT_DECISION, RideLifecycleManager.deriveStage(incoming, isBriefSpoken = true))
+        assertEquals(RideStage.HEAD_TO_PICKUP, RideLifecycleManager.deriveStage(incoming.copy(status = OrderStatus.ACCEPTED.name)))
+        assertEquals(RideStage.HEAD_TO_DROP, RideLifecycleManager.deriveStage(incoming.copy(status = OrderStatus.PICKED_UP.name)))
+        assertEquals(RideStage.COMPLETE_AND_SAVE, RideLifecycleManager.deriveStage(incoming.copy(status = OrderStatus.DELIVERED.name)))
+
+        val knSnapshot = RideLifecycleManager.buildSnapshot(incoming, profile, RiderLanguage.KANNADA)
+        assertTrue(knSnapshot.localizedProfitBrief.contains("LoadShare"))
+        assertTrue(knSnapshot.localizedProfitBrief.contains("70"))
+        assertTrue(knSnapshot.localizedProfitBrief.contains("ನೆಟ್ ಲಾಭ"))
+
+        val hiSnapshot = RideLifecycleManager.buildSnapshot(incoming, profile, RiderLanguage.HINDI)
+        assertTrue(hiSnapshot.localizedProfitBrief.contains("नेट कमाई"))
+    }
+
+    // 18. RideProfitCalculator (Petrol/CNG/EV/Cycle), Support Tickets, Tier1 Helper, Two-Wheeler Nav & GeminiFallbackClient
+    @Test
+    fun profitCalculatorTier1NavAndGeminiFallback_workReliablyOffline() {
+        val cycleProfit = RideProfitCalculator.calculate(
+            grossPayInr = 55.0,
+            distanceKm = 2.5,
+            vehicleMode = VehicleMode.CYCLE,
+            fuelType = FuelType.NONE,
+            mileageKmPerUnit = 0.0,
+            fuelPricePerUnit = 0.0
+        )
+        assertEquals(0.0, cycleProfit.energyCostInr, 0.001)
+        assertEquals(55.0, cycleProfit.netProfitInr, 0.001)
+        assertFalse(cycleProfit.isLossRide)
+
+        val lossRide = RideProfitCalculator.calculate(
+            grossPayInr = 15.0,
+            distanceKm = 10.0,
+            vehicleMode = VehicleMode.BIKE,
+            fuelType = FuelType.PETROL,
+            mileageKmPerUnit = 40.0,
+            fuelPricePerUnit = 100.0
+        )
+        assertTrue(lossRide.isLossRide)
+        assertEquals(-10.0, lossRide.netProfitInr, 0.01)
+
+        val ticket = RiderSupportTicket(
+            id = "RB1029",
+            platformName = "Swiggy",
+            category = SupportTicketCategory.WRONG_FILL,
+            lossAmountInr = 60.0,
+            note = "Store packed wrong order"
+        )
+        val reportText = ticket.buildShareableReport("Bengaluru")
+        assertTrue(reportText.contains("RB1029"))
+        assertTrue(reportText.contains("Swiggy"))
+        assertTrue(reportText.contains("₹60"))
+
+        // Tier 1 Notification Action matching & TTL expiry
+        Tier1NotificationActionHelper.clearAll()
+        val now = 1_000_000L
+        Tier1NotificationActionHelper.recordTestActions(
+            packageName = "com.loadshare.deliveryapp",
+            actions = listOf(
+                CachedNotificationAction(label = "Accept Order", pendingIntent = null, postedAtMs = now),
+                CachedNotificationAction(label = "Decline", pendingIntent = null, postedAtMs = now)
+            )
+        )
+        val matchedAccept = Tier1NotificationActionHelper.findMatchingAction(
+            packageName = "com.loadshare.deliveryapp",
+            action = RiderAppAction.ACCEPT,
+            nowMs = now + 5_000L
+        )
+        assertEquals("Accept Order", matchedAccept?.label)
+        val expiredAccept = Tier1NotificationActionHelper.findMatchingAction(
+            packageName = "com.loadshare.deliveryapp",
+            action = RiderAppAction.ACCEPT,
+            nowMs = now + 200_000L
+        )
+        assertNull(expiredAccept)
+
+        // Two-wheeler, Cycle & Auto Google Maps URIs
+        assertTrue(LiveNavigationHelper.buildNavigationUri("Koramangala", VehicleMode.BIKE).toString().endsWith("&mode=l"))
+        assertTrue(LiveNavigationHelper.buildNavigationUri("Koramangala", VehicleMode.CYCLE).toString().endsWith("&mode=b"))
+        assertTrue(LiveNavigationHelper.buildNavigationUri("Koramangala", VehicleMode.AUTO).toString().endsWith("&mode=d"))
+
+        // GeminiFallbackClient TTS cleaner & offline multilingual replies
+        assertEquals("Accept now for 70 rupees.", GeminiFallbackClient.cleanForTts("**Accept** now for `70` rupees."))
+        val offlineKannada = GeminiFallbackClient.buildLocalizedOfflineReply(
+            language = RiderLanguage.KANNADA,
+            activeOrder = null,
+            profile = RiderProfileEntity(assistantName = "Rider Bol")
+        )
+        assertTrue(offlineKannada.contains("Rider Bol"))
     }
 }
