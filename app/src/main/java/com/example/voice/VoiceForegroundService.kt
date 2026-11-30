@@ -11,14 +11,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -31,22 +29,17 @@ import com.example.connector.RiderAppAction
 import com.example.core.RiderLanguage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
-import kotlin.math.sqrt
 
 private const val FGS_TAG = "VoiceForegroundService"
 
@@ -77,29 +70,34 @@ sealed interface ContinuousVoiceEvent {
 
 /**
  * Play-policy compliant microphone Foreground Service (`FOREGROUND_SERVICE_TYPE_MICROPHONE`)
- * with non-blocking coroutine audio processing and instant post-AI microphone activation:
+ * engineered for **zero-touch, first-try "Rider Bol" wake-word & hands-free Speech-to-Text**:
  *
- * 1. **Zero-Lag Background Audio Coroutine**: Runs adaptive noise-floor `AudioRecord` PCM VAD
- *    on a dedicated single-thread `Dispatchers.IO.limitedParallelism(1)` dispatcher with zero
- *    `Thread.join()` blocking on the Main Thread.
- * 2. **Instant Post-AI Follow-Up Trigger**: Calling [armImmediateFollowUp] opens an awake
- *    window so the exact moment TTS clears (`160ms` acoustic settle), `SpeechRecognizer`
- *    activates automatically without manual user input.
- * 3. **Off-Main-Thread Intent/Wake Matching**: Runs N-best `WakeWordMatcher` parsing on
- *    `Dispatchers.Default` so Compose frame rendering stays smooth even during continuous speech.
+ * 1. **Zero-Clip Direct Continuous Speech-to-Text**: Keeps Android's `SpeechRecognizer` directly
+ *    armed on the microphone instead of gating behind a slow `AudioRecord -> release -> SpeechRecognizer`
+ *    handoff that clips the first 700ms of "Rider Bol". Saying "Rider Bol" once wakes on the first try!
+ * 2. **Instant Partial-Result Wake Commit**: Detects "Rider Bol" in real-time `onPartialResults` across
+ *    all N-best hypotheses and commits the wake greeting within 650ms if the rider pauses, OR lets a
+ *    full inline command ("Rider Bol go online") finish smoothly in a single pass.
+ * 3. **Automatic On-Device Speech Fallback (Android 13+)**: If network STT returns `ERROR_NETWORK` /
+ *    `ERROR_NETWORK_TIMEOUT` (e.g., basement parking or poor signal), seamlessly switches to Android's
+ *    on-device `SpeechRecognizer` so wake-word & core commands keep working offline.
+ * 4. **Self-Healing Recognizer Watchdog + Partial WakeLock**: Automatically recovers if an OEM speech
+ *    binder silently stalls without firing `onResults`/`onError`, and holds a safe partial WakeLock
+ *    while active so background listening over Blinkit/Zomato never drops.
  */
-@OptIn(ExperimentalCoroutinesApi::class)
 class VoiceForegroundService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val audioIoDispatcher = Dispatchers.IO.limitedParallelism(1)
 
     private var speechRecognizer: SpeechRecognizer? = null
+    private var usingOnDeviceRecognizer = false
     private var isSpeechRecognizerBusy = false
     private var isManualPaused = false
     private var consecutiveErrorCount = 0
     private var awakeWindowUntilMs: Long = 0L
+
+    private var partialWakeLock: PowerManager.WakeLock? = null
 
     @Volatile
     private var currentLanguage: RiderLanguage = RiderLanguage.KANNADA
@@ -112,22 +110,68 @@ class VoiceForegroundService : Service() {
 
     private var lastRmsEmitMs: Long = 0L
 
-    // Non-blocking coroutine VAD monitor (never calls Thread.join on Main Thread)
-    private val vadActive = AtomicBoolean(false)
-    private var vadJob: Job? = null
-    private var vadUnavailableOnDevice = false
+    // Per-pass wake tracking to guarantee instant partial wake without double-firing
+    private var partialWakeMatchedName: String? = null
+    private var partialWakeEmittedInCurrentPass = false
+    private var lastWakeEventEmittedAtMs: Long = 0L
+    private var lastPartialTextInCurrentPass: String = ""
 
     private val resumeLoopRunnable = Runnable {
         if (_isRunning.value && !isManualPaused && !_ttsSpeakingGate.value && !_manualMicGate.value) {
-            enterAppropriateListeningStage()
+            startSpeechRecognitionPass()
         }
     }
 
     private val awakeTimeoutRunnable = Runnable {
         if (_isRunning.value && !isManualPaused) {
             updateModeAndNotification()
-            if (!isSpeechRecognizerBusy && !vadActive.get() && !_ttsSpeakingGate.value && !_manualMicGate.value) {
-                enterAppropriateListeningStage()
+            if (!isSpeechRecognizerBusy && !_ttsSpeakingGate.value && !_manualMicGate.value) {
+                startSpeechRecognitionPass()
+            }
+        }
+    }
+
+    /**
+     * Safety watchdog: if Android's SpeechRecognizer binder hangs without invoking onResults or onError
+     * (a known OEM quirk during long background runs), cleanly recreate and re-arm the microphone.
+     */
+    private val recognizerWatchdogRunnable = Runnable {
+        if (_isRunning.value && isSpeechRecognizerBusy && !isManualPaused && !_ttsSpeakingGate.value && !_manualMicGate.value) {
+            Log.w(FGS_TAG, "SpeechRecognizer watchdog fired after ${RECOGNIZER_WATCHDOG_MS}ms — recreating recognizer")
+            val pendingPartial = lastPartialTextInCurrentPass
+            val pendingWake = partialWakeMatchedName
+            val alreadyEmitted = partialWakeEmittedInCurrentPass
+            destroySpeechRecognizer()
+            if (pendingWake != null && !alreadyEmitted && System.currentTimeMillis() - lastWakeEventEmittedAtMs > 2_000L) {
+                emitWakeOnlyNow(pendingWake)
+            } else if (pendingPartial.isNotBlank() && System.currentTimeMillis() < awakeWindowUntilMs) {
+                val assistantSnapshot = currentAssistantName
+                serviceScope.launch(Dispatchers.Default) {
+                    processContinuousTranscript(pendingPartial, listOf(pendingPartial), assistantSnapshot, wakeAlreadyEmitted = alreadyEmitted)
+                }
+            }
+            scheduleResume(220L)
+        }
+    }
+
+    /**
+     * Fast wake commit: when the rider says "Rider Bol" in onPartialResults and pauses for 650ms,
+     * wake up immediately instead of waiting 2+ seconds for Android end-of-speech silence timeout.
+     */
+    private val partialWakeCommitRunnable = Runnable {
+        val matchedName = partialWakeMatchedName ?: return@Runnable
+        if (!partialWakeEmittedInCurrentPass &&
+            _isRunning.value &&
+            !isManualPaused &&
+            !_ttsSpeakingGate.value &&
+            !_manualMicGate.value
+        ) {
+            // Confirm partial transcript still hasn't grown into a trailing command
+            val latestCheck = WakeWordMatcher.match(lastPartialTextInCurrentPass, currentAssistantName)
+            if (latestCheck is WakeWordMatchResult.WakeOnly) {
+                partialWakeEmittedInCurrentPass = true
+                stopSpeechRecognizerOnly()
+                emitWakeOnlyNow(matchedName)
             }
         }
     }
@@ -142,10 +186,12 @@ class VoiceForegroundService : Service() {
                 isManualPaused = !isManualPaused
                 if (isManualPaused) {
                     stopAllCaptureInternal()
+                    releaseWakeLockSafe()
                     _continuousMode.value = ContinuousVoiceMode.PAUSED_BY_USER
                 } else {
+                    acquireWakeLockSafe()
                     consecutiveErrorCount = 0
-                    scheduleResume(250L)
+                    scheduleResume(160L)
                 }
                 refreshPersistentNotification()
                 return START_STICKY
@@ -162,23 +208,17 @@ class VoiceForegroundService : Service() {
                 openAwakeWindowNow()
                 updateModeAndNotification()
                 if (!isManualPaused && !_ttsSpeakingGate.value && !_manualMicGate.value) {
-                    stopVadMonitorAsync()
-                    scheduleResume(140L)
+                    if (!isSpeechRecognizerBusy) {
+                        scheduleResume(110L)
+                    }
                 }
                 return START_STICKY
             }
             ACTION_UPDATE_CONFIG -> {
-                val prevAwaiting = _awaitingOrderConfirmation.value
                 applyIntentExtras(intent)
                 updateModeAndNotification()
-                val needsImmediateSpeech = _awaitingOrderConfirmation.value || System.currentTimeMillis() < awakeWindowUntilMs
-                if (!isManualPaused && !_ttsSpeakingGate.value && !_manualMicGate.value) {
-                    if (needsImmediateSpeech && !isSpeechRecognizerBusy) {
-                        stopVadMonitorAsync()
-                        scheduleResume(160L)
-                    } else if (!prevAwaiting && !isSpeechRecognizerBusy && !vadActive.get()) {
-                        scheduleResume(260L)
-                    }
+                if (!isManualPaused && !_ttsSpeakingGate.value && !_manualMicGate.value && !isSpeechRecognizerBusy) {
+                    scheduleResume(160L)
                 }
                 return START_STICKY
             }
@@ -188,9 +228,9 @@ class VoiceForegroundService : Service() {
                     stopAllCaptureInternal()
                     _continuousMode.value = ContinuousVoiceMode.PAUSED_FOR_SPEECH
                 } else if (!isManualPaused) {
-                    // Instant 160ms handoff when awaiting confirmation or AI follow-up; calm 320ms on standby
+                    // Instant 130ms handoff when awaiting confirmation or AI follow-up; fast 220ms on standby
                     val immediateFollowUp = _awaitingOrderConfirmation.value || System.currentTimeMillis() < awakeWindowUntilMs
-                    scheduleResume(if (immediateFollowUp) 160L else 320L)
+                    scheduleResume(if (immediateFollowUp) 130L else 220L)
                 }
                 refreshPersistentNotification()
                 return START_STICKY
@@ -212,6 +252,7 @@ class VoiceForegroundService : Service() {
         val alreadyRunning = _isRunning.value
         applyIntentExtras(intent)
         ensureNotificationChannel()
+        acquireWakeLockSafe()
 
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
@@ -225,17 +266,52 @@ class VoiceForegroundService : Service() {
 
         ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), fgsType)
 
-        if (!alreadyRunning || (!isSpeechRecognizerBusy && !vadActive.get())) {
+        if (!alreadyRunning || !isSpeechRecognizerBusy) {
             consecutiveErrorCount = 0
-            scheduleResume(220L)
+            scheduleResume(150L)
         }
         return START_STICKY
+    }
+
+    @SuppressLint("WakelockTimeout")
+    private fun acquireWakeLockSafe() {
+        runCatching {
+            if (partialWakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                partialWakeLock = pm?.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "RiderBol::HandsFreeWakeWordLock"
+                )?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (partialWakeLock?.isHeld == false) {
+                partialWakeLock?.acquire()
+            }
+        }.onFailure {
+            Log.w(FGS_TAG, "Partial wake lock unavailable: ${it.message}")
+        }
+    }
+
+    private fun releaseWakeLockSafe() {
+        runCatching {
+            if (partialWakeLock?.isHeld == true) {
+                partialWakeLock?.release()
+            }
+        }
     }
 
     private fun openAwakeWindowNow() {
         awakeWindowUntilMs = System.currentTimeMillis() + AWAKE_WINDOW_MS
         mainHandler.removeCallbacks(awakeTimeoutRunnable)
         mainHandler.postDelayed(awakeTimeoutRunnable, AWAKE_WINDOW_MS + 100L)
+    }
+
+    private fun emitWakeOnlyNow(matchedName: String) {
+        lastWakeEventEmittedAtMs = System.currentTimeMillis()
+        openAwakeWindowNow()
+        updateModeAndNotification()
+        _events.tryEmit(ContinuousVoiceEvent.WakeWordDetected(matchedName))
     }
 
     private fun applyIntentExtras(intent: Intent?) {
@@ -253,190 +329,63 @@ class VoiceForegroundService : Service() {
         }
     }
 
-    private fun enterAppropriateListeningStage() {
-        mainHandler.removeCallbacks(resumeLoopRunnable)
-        if (!_isRunning.value || isManualPaused || _ttsSpeakingGate.value || _manualMicGate.value) {
-            updateModeAndNotification()
-            return
+    private fun ensureSpeechRecognizer(preferOnDevice: Boolean = usingOnDeviceRecognizer): SpeechRecognizer? {
+        if (speechRecognizer != null && usingOnDeviceRecognizer == preferOnDevice) {
+            return speechRecognizer
         }
+        destroySpeechRecognizer()
 
-        val needsDirectSpeech = _awaitingOrderConfirmation.value || System.currentTimeMillis() < awakeWindowUntilMs
-        if (needsDirectSpeech) {
-            stopVadMonitorAsync {
-                if (_isRunning.value && !isManualPaused && !_ttsSpeakingGate.value && !_manualMicGate.value) {
-                    startSpeechRecognitionPass()
+        if (preferOnDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            SpeechRecognizer.isOnDeviceRecognitionAvailable(applicationContext)
+        ) {
+            val onDevice = runCatching {
+                SpeechRecognizer.createOnDeviceSpeechRecognizer(applicationContext).apply {
+                    setRecognitionListener(createRecognitionListener())
                 }
-            }
-        } else if (!vadUnavailableOnDevice) {
-            stopSpeechRecognizerOnly()
-            startSteadyVadStandby()
-        } else {
-            startSpeechRecognitionPass()
-        }
-    }
-
-    /**
-     * Runs a single steady, silent `AudioRecord` PCM monitor on [audioIoDispatcher].
-     * Uses an adaptive ambient noise floor so traffic wind doesn't false-trigger while
-     * human speech wakes `SpeechRecognizer` within ~190ms — with zero main-thread blocking.
-     */
-    @SuppressLint("MissingPermission")
-    private fun startSteadyVadStandby() {
-        if (vadActive.get() || isSpeechRecognizerBusy) return
-        if (!_isRunning.value || isManualPaused || _ttsSpeakingGate.value || _manualMicGate.value) return
-
-        vadActive.set(true)
-        updateModeAndNotification()
-
-        vadJob?.cancel()
-        vadJob = serviceScope.launch(audioIoDispatcher) {
-            val sampleRate = 16000
-            val minBuf = AudioRecord.getMinBufferSize(
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT
-            )
-            if (minBuf <= 0) {
-                vadUnavailableOnDevice = true
-                vadActive.set(false)
-                mainHandler.post { startSpeechRecognitionPass() }
-                return@launch
-            }
-
-            val recorder = runCatching {
-                AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf * 2
-                )
             }.getOrNull()
-
-            if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
-                runCatching { recorder?.release() }
-                vadUnavailableOnDevice = true
-                vadActive.set(false)
-                mainHandler.post { startSpeechRecognitionPass() }
-                return@launch
-            }
-
-            val buffer = ShortArray(1024) // ~64ms at 16kHz
-            var consecutiveVoiceFrames = 0
-            var ambientFloorRms = 420.0
-            var handoffTriggered = false
-
-            try {
-                recorder.startRecording()
-                while (
-                    isActive &&
-                    vadActive.get() &&
-                    !externalMicYieldRequested.get() &&
-                    _isRunning.value &&
-                    !isManualPaused &&
-                    !_ttsSpeakingGate.value &&
-                    !_manualMicGate.value
-                ) {
-                    val read = recorder.read(buffer, 0, buffer.size)
-                    if (read <= 0) {
-                        delay(30L)
-                        continue
-                    }
-                    var sumSquares = 0.0
-                    for (i in 0 until read) {
-                        val s = buffer[i].toDouble()
-                        sumSquares += s * s
-                    }
-                    val rms = sqrt(sumSquares / read)
-                    val dynamicThreshold = maxOf(1050.0, ambientFloorRms * 1.9).coerceAtMost(3200.0)
-
-                    if (rms > dynamicThreshold) {
-                        consecutiveVoiceFrames++
-                        val normalizedDb = ((rms / 3000.0) * 10.0).toFloat().coerceIn(1.5f, 10f)
-                        val nowMs = System.currentTimeMillis()
-                        if (nowMs - lastRmsEmitMs >= 100L) {
-                            lastRmsEmitMs = nowMs
-                            _continuousRmsDb.value = normalizedDb
-                        }
-                        if (consecutiveVoiceFrames >= 3) {
-                            handoffTriggered = true
-                            vadActive.set(false)
-                            break
-                        }
-                    } else {
-                        consecutiveVoiceFrames = 0
-                        // Gently track background engine/wind floor so threshold adapts outdoors
-                        ambientFloorRms = (ambientFloorRms * 0.94) + (rms * 0.06)
-                        if (_continuousRmsDb.value != 0f) {
-                            _continuousRmsDb.value = 0f
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                Log.w(FGS_TAG, "VAD standby stopped: ${e.message}")
-            } finally {
-                vadActive.set(false)
-                _continuousRmsDb.value = 0f
-                runCatching {
-                    if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                        recorder.stop()
-                    }
-                    recorder.release()
-                }
-            }
-
-            // AudioRecord is now 100% released -> safe to hand off to SpeechRecognizer on main thread
-            if (handoffTriggered && _isRunning.value && !isManualPaused && !_ttsSpeakingGate.value && !_manualMicGate.value) {
-                mainHandler.post {
-                    if (_isRunning.value && !isManualPaused && !_ttsSpeakingGate.value && !_manualMicGate.value) {
-                        startSpeechRecognitionPass()
-                    }
-                }
+            if (onDevice != null) {
+                usingOnDeviceRecognizer = true
+                speechRecognizer = onDevice
+                return onDevice
             }
         }
-    }
 
-    /**
-     * Cancels the background VAD coroutine without blocking the Main Thread.
-     * If [onReleased] is supplied, invokes it on [mainHandler] as soon as `AudioRecord` is freed.
-     */
-    private fun stopVadMonitorAsync(onReleased: (() -> Unit)? = null) {
-        vadActive.set(false)
-        val runningJob = vadJob
-        vadJob = null
-        if (runningJob == null || !runningJob.isActive) {
-            onReleased?.let { mainHandler.post(it) }
-            return
-        }
-        runningJob.cancel()
-        if (onReleased != null) {
-            runningJob.invokeOnCompletion {
-                mainHandler.post(onReleased)
-            }
-        }
-    }
-
-    private fun ensureSpeechRecognizer(): SpeechRecognizer? {
-        if (!SpeechRecognizer.isRecognitionAvailable(applicationContext)) {
-            return null
-        }
-        if (speechRecognizer == null) {
+        if (SpeechRecognizer.isRecognitionAvailable(applicationContext)) {
+            usingOnDeviceRecognizer = false
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(applicationContext).apply {
                 setRecognitionListener(createRecognitionListener())
             }
+            return speechRecognizer
         }
-        return speechRecognizer
+
+        // Last resort: on-device recognizer on Android 13+ even if network recognition reports unavailable
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            SpeechRecognizer.isOnDeviceRecognitionAvailable(applicationContext)
+        ) {
+            val onDevice = runCatching {
+                SpeechRecognizer.createOnDeviceSpeechRecognizer(applicationContext).apply {
+                    setRecognitionListener(createRecognitionListener())
+                }
+            }.getOrNull()
+            if (onDevice != null) {
+                usingOnDeviceRecognizer = true
+                speechRecognizer = onDevice
+                return onDevice
+            }
+        }
+        return null
     }
 
     private fun startSpeechRecognitionPass() {
         mainHandler.removeCallbacks(resumeLoopRunnable)
+        mainHandler.removeCallbacks(partialWakeCommitRunnable)
         if (!_isRunning.value || isManualPaused || _ttsSpeakingGate.value || _manualMicGate.value) {
             updateModeAndNotification()
             return
         }
         if (isSpeechRecognizerBusy) return
 
-        val recognizer = ensureSpeechRecognizer()
+        val recognizer = ensureSpeechRecognizer(preferOnDevice = usingOnDeviceRecognizer)
         if (recognizer == null) {
             _continuousMode.value = ContinuousVoiceMode.UNAVAILABLE
             _continuousPartial.value = "Speech recognition unavailable on this device"
@@ -444,43 +393,67 @@ class VoiceForegroundService : Service() {
             return
         }
 
+        partialWakeMatchedName = null
+        partialWakeEmittedInCurrentPass = false
+        lastPartialTextInCurrentPass = ""
+
+        val isAwakeOrConfirm = _awaitingOrderConfirmation.value || System.currentTimeMillis() < awakeWindowUntilMs
+        val completeSilenceMs = if (isAwakeOrConfirm) 2200L else 1400L
+        val possiblyCompleteSilenceMs = if (isAwakeOrConfirm) 1400L else 950L
+        val minSpeechLengthMs = if (isAwakeOrConfirm) 2200L else 1500L
+
         try {
             val recognizerIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, currentLanguage.bcp47)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, currentLanguage.bcp47)
+                putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 4)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2600L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 3000L)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 6)
+                putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, completeSilenceMs)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, possiblyCompleteSilenceMs)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, minSpeechLengthMs)
             }
             isSpeechRecognizerBusy = true
             updateModeAndNotification()
+            armRecognizerWatchdog()
             recognizer.startListening(recognizerIntent)
         } catch (e: Exception) {
             Log.e(FGS_TAG, "Speech recognition pass failed", e)
             isSpeechRecognizerBusy = false
+            cancelRecognizerWatchdog()
             destroySpeechRecognizer()
-            scheduleResume(1200L)
+            scheduleResume(650L)
         }
+    }
+
+    private fun armRecognizerWatchdog() {
+        mainHandler.removeCallbacks(recognizerWatchdogRunnable)
+        mainHandler.postDelayed(recognizerWatchdogRunnable, RECOGNIZER_WATCHDOG_MS)
+    }
+
+    private fun cancelRecognizerWatchdog() {
+        mainHandler.removeCallbacks(recognizerWatchdogRunnable)
     }
 
     private fun createRecognitionListener(): RecognitionListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
             isSpeechRecognizerBusy = true
             consecutiveErrorCount = 0
+            armRecognizerWatchdog()
             updateModeAndNotification()
         }
 
         override fun onBeginningOfSpeech() {
             isSpeechRecognizerBusy = true
+            armRecognizerWatchdog()
         }
 
         override fun onRmsChanged(rmsdB: Float) {
             val clamped = rmsdB.coerceIn(0f, 12f)
             val nowMs = System.currentTimeMillis()
-            if (nowMs - lastRmsEmitMs >= 90L && abs(clamped - _continuousRmsDb.value) >= 0.7f) {
+            if (nowMs - lastRmsEmitMs >= 85L && abs(clamped - _continuousRmsDb.value) >= 0.6f) {
                 lastRmsEmitMs = nowMs
                 _continuousRmsDb.value = clamped
             }
@@ -494,69 +467,150 @@ class VoiceForegroundService : Service() {
 
         override fun onError(error: Int) {
             isSpeechRecognizerBusy = false
+            cancelRecognizerWatchdog()
+            mainHandler.removeCallbacks(partialWakeCommitRunnable)
             _continuousRmsDb.value = 0f
+
+            // If we already spotted "Rider Bol" in onPartialResults right before traffic noise caused
+            // ERROR_NO_MATCH or ERROR_SPEECH_TIMEOUT, STILL wake the assistant immediately!
+            val rescuedWake = partialWakeMatchedName
+            val rescuedPartial = lastPartialTextInCurrentPass
+            val wakeAlreadySent = partialWakeEmittedInCurrentPass
+            partialWakeMatchedName = null
+            partialWakeEmittedInCurrentPass = false
+            lastPartialTextInCurrentPass = ""
+
             if (!_isRunning.value || isManualPaused || _ttsSpeakingGate.value || _manualMicGate.value) {
                 updateModeAndNotification()
                 return
             }
+
+            if (rescuedWake != null && !wakeAlreadySent &&
+                (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+            ) {
+                val res = WakeWordMatcher.match(rescuedPartial, currentAssistantName)
+                if (res is WakeWordMatchResult.WakeWithCommand) {
+                    awakeWindowUntilMs = 0L
+                    _events.tryEmit(
+                        ContinuousVoiceEvent.SpokenCommandReady(
+                            commandText = res.strippedCommand,
+                            rawTranscript = rescuedPartial,
+                            triggeredByWakeWord = true
+                        )
+                    )
+                } else {
+                    emitWakeOnlyNow(rescuedWake)
+                }
+                scheduleResume(220L)
+                return
+            }
+
             when (error) {
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
                     shutdownServiceCleanly()
                     return
                 }
+                SpeechRecognizer.ERROR_NETWORK,
+                SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                SpeechRecognizer.ERROR_SERVER -> {
+                    // Seamlessly fail over to Android 13+ on-device speech recognizer when offline
+                    if (!usingOnDeviceRecognizer && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        SpeechRecognizer.isOnDeviceRecognitionAvailable(applicationContext)
+                    ) {
+                        Log.w(FGS_TAG, "Network STT error=$error — switching to on-device SpeechRecognizer")
+                        usingOnDeviceRecognizer = true
+                        destroySpeechRecognizer()
+                        scheduleResume(240L)
+                    } else {
+                        consecutiveErrorCount = (consecutiveErrorCount + 1).coerceAtMost(4)
+                        destroySpeechRecognizer()
+                        scheduleResume(600L * consecutiveErrorCount)
+                    }
+                }
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
                 SpeechRecognizer.ERROR_CLIENT,
                 SpeechRecognizer.ERROR_AUDIO -> {
                     destroySpeechRecognizer()
-                    scheduleResume(1200L)
+                    scheduleResume(550L)
                 }
                 SpeechRecognizer.ERROR_NO_MATCH,
                 SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                    val stillDirect = _awaitingOrderConfirmation.value || System.currentTimeMillis() < awakeWindowUntilMs
-                    val delay = when {
-                        !vadUnavailableOnDevice && !stillDirect -> 260L
-                        stillDirect -> 320L
-                        else -> {
-                            consecutiveErrorCount = (consecutiveErrorCount + 1).coerceAtMost(4)
-                            (1500L * consecutiveErrorCount).coerceAtMost(5000L)
-                        }
-                    }
-                    scheduleResume(delay)
+                    // Crisp, seamless restart in standby so saying "Rider Bol" anytime never hits a 5-second dead zone!
+                    consecutiveErrorCount = 0
+                    scheduleResume(180L)
                 }
                 else -> {
                     consecutiveErrorCount = (consecutiveErrorCount + 1).coerceAtMost(4)
-                    scheduleResume(1600L * consecutiveErrorCount)
+                    destroySpeechRecognizer()
+                    scheduleResume(500L * consecutiveErrorCount)
                 }
             }
         }
 
         override fun onResults(results: Bundle?) {
             isSpeechRecognizerBusy = false
+            cancelRecognizerWatchdog()
+            mainHandler.removeCallbacks(partialWakeCommitRunnable)
             consecutiveErrorCount = 0
             _continuousRmsDb.value = 0f
+
+            val wakeAlreadySent = partialWakeEmittedInCurrentPass
+            partialWakeMatchedName = null
+            partialWakeEmittedInCurrentPass = false
+            lastPartialTextInCurrentPass = ""
+
             val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-            val best = candidates.firstOrNull().orEmpty().trim()
+            val best = WakeWordMatcher.pickBestCandidate(candidates, currentAssistantName)
             if (best.isNotBlank()) {
                 _continuousPartial.value = best
-                // Offload wake-word & intent matching onto background computation thread
                 val assistantSnapshot = currentAssistantName
                 serviceScope.launch(Dispatchers.Default) {
-                    processContinuousTranscript(best, candidates, assistantSnapshot)
+                    processContinuousTranscript(best, candidates, assistantSnapshot, wakeAlreadySent)
                 }
             }
             if (_isRunning.value && !isManualPaused && !_ttsSpeakingGate.value && !_manualMicGate.value) {
-                scheduleResume(350L)
+                scheduleResume(190L)
             }
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
-            val partial = partialResults
+            val candidates = partialResults
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                ?.firstOrNull()
                 .orEmpty()
-                .trim()
-            if (partial.isNotBlank()) {
-                _continuousPartial.value = partial
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+            if (candidates.isEmpty()) return
+
+            val bestPartial = WakeWordMatcher.pickBestCandidate(candidates, currentAssistantName)
+            if (bestPartial.isNotBlank()) {
+                lastPartialTextInCurrentPass = bestPartial
+                _continuousPartial.value = bestPartial
+                armRecognizerWatchdog()
+            }
+
+            // Real-time partial wake-word detection across all N-best hypotheses!
+            val now = System.currentTimeMillis()
+            if (_wakeWordEnabled.value &&
+                !_awaitingOrderConfirmation.value &&
+                now >= awakeWindowUntilMs &&
+                !partialWakeEmittedInCurrentPass
+            ) {
+                val (_, match) = WakeWordMatcher.matchBestCandidate(candidates, currentAssistantName)
+                when (match) {
+                    is WakeWordMatchResult.WakeOnly -> {
+                        partialWakeMatchedName = match.matchedName
+                        // If rider pauses for 650ms after "Rider Bol", wake up IMMEDIATELY!
+                        mainHandler.removeCallbacks(partialWakeCommitRunnable)
+                        mainHandler.postDelayed(partialWakeCommitRunnable, PARTIAL_WAKE_COMMIT_MS)
+                    }
+                    is WakeWordMatchResult.WakeWithCommand -> {
+                        // Rider is continuing with an inline command ("Rider Bol go online") —
+                        // cancel fast-wake commit so onResults executes the full command cleanly!
+                        partialWakeMatchedName = match.matchedName
+                        mainHandler.removeCallbacks(partialWakeCommitRunnable)
+                    }
+                    WakeWordMatchResult.NoWakeMatch -> Unit
+                }
             }
         }
 
@@ -566,7 +620,8 @@ class VoiceForegroundService : Service() {
     private fun processContinuousTranscript(
         bestTranscript: String,
         allCandidates: List<String>,
-        assistantName: String
+        assistantName: String,
+        wakeAlreadyEmitted: Boolean
     ) {
         val now = System.currentTimeMillis()
         val isAwaitingOrderConfirm = _awaitingOrderConfirmation.value
@@ -601,9 +656,9 @@ class VoiceForegroundService : Service() {
 
         // Priority 2: Already awake after wake word or post-AI follow-up window
         if (isWithinAwakeWindow) {
-            awakeWindowUntilMs = 0L
             val cleaned = stripOptionalWakePrefix(bestTranscript, assistantName)
             if (cleaned.isNotBlank()) {
+                awakeWindowUntilMs = 0L
                 _events.tryEmit(
                     ContinuousVoiceEvent.SpokenCommandReady(
                         commandText = cleaned,
@@ -613,35 +668,39 @@ class VoiceForegroundService : Service() {
                 )
                 mainHandler.post { updateModeAndNotification() }
                 return
+            } else {
+                // Rider repeated "Rider Bol" while already awake -> refresh awake window & don't swallow it!
+                if (!wakeAlreadyEmitted && (now - lastWakeEventEmittedAtMs) > 2_000L) {
+                    mainHandler.post { emitWakeOnlyNow(assistantName) }
+                }
+                return
             }
         }
 
         // Priority 3: Wake-word standby — scan all top N-best candidates
         if (!_wakeWordEnabled.value) return
-        for (candidate in allCandidates.ifEmpty { listOf(bestTranscript) }) {
-            when (val match = WakeWordMatcher.match(candidate, assistantName)) {
-                is WakeWordMatchResult.WakeWithCommand -> {
-                    awakeWindowUntilMs = 0L
-                    _events.tryEmit(
-                        ContinuousVoiceEvent.SpokenCommandReady(
-                            commandText = match.strippedCommand,
-                            rawTranscript = candidate,
-                            triggeredByWakeWord = true
-                        )
+        val (matchedCandidate, bestMatch) = WakeWordMatcher.matchBestCandidate(
+            candidates = allCandidates.ifEmpty { listOf(bestTranscript) },
+            assistantName = assistantName
+        )
+        when (bestMatch) {
+            is WakeWordMatchResult.WakeWithCommand -> {
+                awakeWindowUntilMs = 0L
+                _events.tryEmit(
+                    ContinuousVoiceEvent.SpokenCommandReady(
+                        commandText = bestMatch.strippedCommand,
+                        rawTranscript = matchedCandidate,
+                        triggeredByWakeWord = true
                     )
-                    mainHandler.post { updateModeAndNotification() }
-                    return
-                }
-                is WakeWordMatchResult.WakeOnly -> {
-                    mainHandler.post {
-                        openAwakeWindowNow()
-                        updateModeAndNotification()
-                    }
-                    _events.tryEmit(ContinuousVoiceEvent.WakeWordDetected(match.matchedName))
-                    return
-                }
-                WakeWordMatchResult.NoWakeMatch -> Unit
+                )
+                mainHandler.post { updateModeAndNotification() }
             }
+            is WakeWordMatchResult.WakeOnly -> {
+                if (!wakeAlreadyEmitted && (now - lastWakeEventEmittedAtMs) > 2_000L) {
+                    mainHandler.post { emitWakeOnlyNow(bestMatch.matchedName) }
+                }
+            }
+            WakeWordMatchResult.NoWakeMatch -> Unit
         }
     }
 
@@ -660,12 +719,16 @@ class VoiceForegroundService : Service() {
 
     private fun stopSpeechRecognizerOnly() {
         isSpeechRecognizerBusy = false
+        cancelRecognizerWatchdog()
+        mainHandler.removeCallbacks(partialWakeCommitRunnable)
         _continuousRmsDb.value = 0f
         runCatching { speechRecognizer?.cancel() }
     }
 
     private fun destroySpeechRecognizer() {
         isSpeechRecognizerBusy = false
+        cancelRecognizerWatchdog()
+        mainHandler.removeCallbacks(partialWakeCommitRunnable)
         _continuousRmsDb.value = 0f
         runCatching {
             speechRecognizer?.cancel()
@@ -675,14 +738,13 @@ class VoiceForegroundService : Service() {
     }
 
     private fun stopAllCaptureInternal() {
-        stopVadMonitorAsync()
         stopSpeechRecognizerOnly()
     }
 
     private fun shutdownServiceCleanly() {
         mainHandler.removeCallbacksAndMessages(null)
-        stopVadMonitorAsync()
         destroySpeechRecognizer()
+        releaseWakeLockSafe()
         _isRunning.value = false
         _continuousMode.value = ContinuousVoiceMode.STOPPED
         _continuousPartial.value = ""
@@ -692,8 +754,8 @@ class VoiceForegroundService : Service() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
-        stopVadMonitorAsync()
         destroySpeechRecognizer()
+        releaseWakeLockSafe()
         serviceScope.cancel()
         _isRunning.value = false
         _continuousMode.value = ContinuousVoiceMode.STOPPED
@@ -732,7 +794,7 @@ class VoiceForegroundService : Service() {
             "Rider Bol Hands-Free Voice",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Persistent notification for steady hands-free wake-word & Accept/Decline voice control."
+            description = "Persistent notification for always-on hands-free 'Rider Bol' wake-word & voice control."
             setShowBadge(false)
         }
         manager.createNotificationChannel(channel)
@@ -802,18 +864,18 @@ class VoiceForegroundService : Service() {
             ContinuousVoiceMode.UNAVAILABLE ->
                 "Rider Bol Hands-Free (Buttons Ready)"
             else ->
-                "$currentAssistantName Ready • Say \"$currentAssistantName\""
+                "$currentAssistantName Always-On • Say \"$currentAssistantName\""
         }
 
         val body = when (mode) {
             ContinuousVoiceMode.AWAITING_ACCEPT_DECLINE ->
                 currentOrderSummary.ifBlank { "Hands-free active — say Accept, Yes, Decline, or No." }
             ContinuousVoiceMode.AWAKE_LISTENING ->
-                "Mic active — speak your follow-up, Accept, Navigate, or ask AI."
+                "Mic active — speak your command, Accept, Go Online, or ask AI."
             ContinuousVoiceMode.PAUSED_BY_USER ->
                 "Tap Resume Mic to re-enable hands-free wake word listening."
             else ->
-                "Steady standby in ${currentLanguage.nativeName} · Say \"$currentAssistantName\"."
+                "Always-on mic in ${currentLanguage.nativeName} · Say \"$currentAssistantName\" anytime."
         }
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -844,7 +906,9 @@ class VoiceForegroundService : Service() {
     companion object {
         private const val CHANNEL_ID = "rider_bol_hands_free_voice"
         private const val NOTIFICATION_ID = 4201
-        private const val AWAKE_WINDOW_MS = 14_000L
+        private const val AWAKE_WINDOW_MS = 18_000L
+        private const val PARTIAL_WAKE_COMMIT_MS = 650L
+        private const val RECOGNIZER_WATCHDOG_MS = 14_000L
 
         private const val ACTION_STOP = "com.example.voice.ACTION_STOP_VOICE_FGS"
         private const val ACTION_TOGGLE_PAUSE = "com.example.voice.ACTION_TOGGLE_PAUSE_VOICE_FGS"
@@ -873,8 +937,27 @@ class VoiceForegroundService : Service() {
 
         private val _awaitingOrderConfirmation = MutableStateFlow(false)
         private val _wakeWordEnabled = MutableStateFlow(true)
+        private val _voiceMatchEnabled = MutableStateFlow(true)
+        private val _roadNoiseSuppressionLevel = MutableStateFlow(2)
+        private val _calibratedFloorRms = MutableStateFlow(460.0)
+        private val _calibratedZcrMin = MutableStateFlow(0.03)
+        private val _calibratedZcrMax = MutableStateFlow(0.35)
         private val _ttsSpeakingGate = MutableStateFlow(false)
         private val _manualMicGate = MutableStateFlow(false)
+
+        fun updateVoiceMatchCalibration(
+            voiceMatchEnabled: Boolean,
+            roadNoiseSuppressionLevel: Int,
+            floorRms: Double,
+            zcrMin: Double,
+            zcrMax: Double
+        ) {
+            _voiceMatchEnabled.value = voiceMatchEnabled
+            _roadNoiseSuppressionLevel.value = roadNoiseSuppressionLevel.coerceIn(1, 3)
+            _calibratedFloorRms.value = floorRms
+            _calibratedZcrMin.value = zcrMin
+            _calibratedZcrMax.value = zcrMax
+        }
 
         private val _events = MutableSharedFlow<ContinuousVoiceEvent>(extraBufferCapacity = 16)
         val events: SharedFlow<ContinuousVoiceEvent> = _events.asSharedFlow()
@@ -975,9 +1058,9 @@ class VoiceForegroundService : Service() {
         }
 
         /**
-         * Synchronously signals the background VAD loop to exit before foreground SpeechRecognizer
-         * starts. Returns true if the foreground service was actively holding the microphone so
-         * the caller can allow a brief hardware audio settle window (~160ms).
+         * Synchronously signals the background recognizer to yield the microphone before
+         * foreground SpeechRecognizer starts. Returns true if the foreground service was actively
+         * holding the microphone so the caller can allow a brief hardware audio settle window (~160ms).
          */
         fun yieldMicImmediately(context: Context): Boolean {
             val wasRunning = _isRunning.value
@@ -985,11 +1068,19 @@ class VoiceForegroundService : Service() {
                 _continuousMode.value != ContinuousVoiceMode.PAUSED_FOR_SPEECH &&
                 _continuousMode.value != ContinuousVoiceMode.PAUSED_BY_USER &&
                 _continuousMode.value != ContinuousVoiceMode.STOPPED
-            setManualMicGate(context, true)
+            externalMicYieldRequested.set(true)
+            _manualMicGate.value = true
+            if (wasRunning) {
+                val intent = Intent(context, VoiceForegroundService::class.java).apply {
+                    action = ACTION_SYNC_AUDIO_GATES
+                }
+                runCatching { context.startService(intent) }
+            }
             return wasCapturing
         }
 
         fun stop(context: Context) {
+            if (!_isRunning.value) return
             val intent = Intent(context, VoiceForegroundService::class.java).apply {
                 action = ACTION_STOP
             }

@@ -2,13 +2,11 @@ package com.example.connector.adapters
 
 import com.example.connector.ActionDispatchResult
 import com.example.connector.ConnectorRuntimeBridge
+import com.example.connector.DeliveryScreenIntelligence
 import com.example.connector.RiderAppAction
-import com.example.core.VehicleEconomics
 import com.example.data.OrderRecordEntity
-import com.example.data.OrderStatus
 import com.example.data.RiderProfileEntity
 import org.json.JSONObject
-import kotlin.math.roundToInt
 
 data class ActionRule(
     val labels: List<String> = emptyList(),
@@ -21,6 +19,8 @@ data class AdapterRuleSet(
     val status: String, // "needs_inspector_log", "active", "test_mode"
     val verified: Boolean,
     val packageName: String,
+    val packageNames: List<String> = emptyList(),
+    val packageKeywords: List<String> = emptyList(),
     val notes: String,
     val notificationPatterns: List<String>,
     val screenClassNames: List<String>,
@@ -28,6 +28,20 @@ data class AdapterRuleSet(
 ) {
     val needsInspectorLog: Boolean
         get() = !verified || status.equals("needs_inspector_log", ignoreCase = true)
+
+    val allPackageNames: List<String>
+        get() = (listOf(packageName) + packageNames)
+            .map { it.trim() }
+            .filter { it.isNotBlank() && it != "*" }
+            .distinct()
+
+    fun matchesPackage(pkg: String): Boolean {
+        if (pkg.isBlank()) return false
+        if (packageName == "*") return true
+        if (allPackageNames.any { it.equals(pkg, ignoreCase = true) }) return true
+        val lower = pkg.lowercase()
+        return packageKeywords.any { kw -> kw.isNotBlank() && lower.contains(kw.lowercase()) }
+    }
 
     companion object {
         fun fromJson(jsonText: String): AdapterRuleSet {
@@ -41,6 +55,22 @@ data class AdapterRuleSet(
             val screens = mutableListOf<String>()
             if (screenArr != null) {
                 for (i in 0 until screenArr.length()) screens.add(screenArr.optString(i))
+            }
+            val pkgArr = obj.optJSONArray("packageNames")
+            val packages = mutableListOf<String>()
+            if (pkgArr != null) {
+                for (i in 0 until pkgArr.length()) {
+                    val p = pkgArr.optString(i).trim()
+                    if (p.isNotBlank()) packages.add(p)
+                }
+            }
+            val kwArr = obj.optJSONArray("packageKeywords")
+            val keywords = mutableListOf<String>()
+            if (kwArr != null) {
+                for (i in 0 until kwArr.length()) {
+                    val k = kwArr.optString(i).trim()
+                    if (k.isNotBlank()) keywords.add(k)
+                }
             }
             val actionsObj = obj.optJSONObject("actions")
             val actionsMap = mutableMapOf<String, ActionRule>()
@@ -66,6 +96,8 @@ data class AdapterRuleSet(
                 status = obj.optString("status", "needs_inspector_log"),
                 verified = obj.optBoolean("verified", false),
                 packageName = obj.optString("packageName", ""),
+                packageNames = packages,
+                packageKeywords = keywords,
                 notes = obj.optString("notes", ""),
                 notificationPatterns = patterns,
                 screenClassNames = screens,
@@ -104,6 +136,8 @@ interface DeliveryAppAdapter {
     fun openChat(): ActionDispatchResult
     fun sendChat(text: String): ActionDispatchResult
     fun readChatReplies(): String?
+    fun goOnline(): ActionDispatchResult = ConnectorRuntimeBridge.dispatchActionToDeliveryApp(RiderAppAction.GO_ONLINE)
+    fun goOffline(): ActionDispatchResult = ConnectorRuntimeBridge.dispatchActionToDeliveryApp(RiderAppAction.GO_OFFLINE)
 }
 
 abstract class RuleDrivenDeliveryAdapter(
@@ -114,75 +148,28 @@ abstract class RuleDrivenDeliveryAdapter(
     override val displayName: String get() = rules.displayName
 
     private val inrRegex = Regex("(?:₹|Rs\\.?|INR)\\s*(\\d+(?:\\.\\d{1,2})?)", RegexOption.IGNORE_CASE)
-    private val kmRegex = Regex("(\\d+(?:\\.\\d{1,2})?)\\s*km", RegexOption.IGNORE_CASE)
-    private val minRegex = Regex("(\\d+)\\s*(?:min|mins|minutes)", RegexOption.IGNORE_CASE)
 
     override fun detectNewOrder(notification: RawNotificationData): Boolean {
         if (rules.needsInspectorLog) return false
-        if (rules.packageName.isNotBlank() && rules.packageName != "*" &&
-            !rules.packageName.equals(notification.packageName, ignoreCase = true)
-        ) {
+        if (rules.packageName != "*" && !rules.matchesPackage(notification.packageName)) {
             return false
         }
         val combined = "${notification.title} ${notification.body}".lowercase()
-        return rules.notificationPatterns.any { pattern ->
+        val hasPattern = rules.notificationPatterns.any { pattern ->
             pattern.isNotBlank() && combined.contains(pattern.lowercase())
-        } && inrRegex.containsMatchIn(combined)
+        }
+        return hasPattern && inrRegex.containsMatchIn(combined)
     }
 
     override fun parseOrder(screen: RawScreenSnapshot, profile: RiderProfileEntity): OrderRecordEntity? {
         if (rules.needsInspectorLog) return null
-        val sanitizedTexts = screen.visibleTexts
-            .map { com.example.data.RiderRepository.sanitizePersonalInfo(it).trim() }
-            .filter { it.isNotEmpty() }
-        val combined = sanitizedTexts.joinToString(" ")
-        val grossPay = inrRegex.find(combined)?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: return null
-        val distanceKm = kmRegex.find(combined)?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: 3.5
-        val minutes = minRegex.find(combined)?.groupValues?.getOrNull(1)?.toIntOrNull()
-            ?: (distanceKm * 4.5).roundToInt().coerceAtLeast(10)
-        val fuelCost = VehicleEconomics.calculateFuelCostInr(
-            distanceKm = distanceKm,
-            mileageKmPerUnit = profile.mileageKmPerUnit,
-            fuelPricePerUnit = profile.fuelPricePerUnit
-        )
-        val netPay = VehicleEconomics.calculateNetPayInr(
-            grossPayInr = grossPay,
-            distanceKm = distanceKm,
-            mileageKmPerUnit = profile.mileageKmPerUnit,
-            fuelPricePerUnit = profile.fuelPricePerUnit
-        )
-
-        val pickupLine = sanitizedTexts.firstOrNull {
-            it.startsWith("Pickup", ignoreCase = true) || it.startsWith("From", ignoreCase = true)
-        }?.substringAfter(':')?.trim()?.takeIf { it.isNotBlank() }
-
-        val dropLine = sanitizedTexts.firstOrNull {
-            it.startsWith("Drop", ignoreCase = true) || it.startsWith("To:", ignoreCase = true)
-        }?.substringAfter(':')?.trim()?.takeIf { it.isNotBlank() }
-
-        val restaurant = sanitizedTexts.firstOrNull { line ->
-            line.length in 3..46 &&
-                !line.startsWith("Pickup", ignoreCase = true) &&
-                !line.startsWith("Drop", ignoreCase = true) &&
-                !inrRegex.containsMatchIn(line)
-        } ?: pickupLine ?: "$displayName Pickup"
-
-        return OrderRecordEntity(
-            platformName = displayName,
+        val analysis = DeliveryScreenIntelligence.analyzeScreen(screen)
+        if (!analysis.isRealOrderOffer) return null
+        return DeliveryScreenIntelligence.toOrderRecord(
+            analysis = analysis,
             packageName = screen.packageName,
-            restaurantName = restaurant,
-            pickupArea = pickupLine ?: "Pickup on $displayName",
-            dropArea = dropLine ?: "Drop area (masked)",
-            distanceKm = distanceKm,
-            estimatedMinutes = minutes,
-            trafficLevel = if (minutes / distanceKm.coerceAtLeast(0.5) > 5.0) "Heavy (estimated)" else "Moderate (estimated)",
-            restaurantsOnRoute = "Captured via verified rule set",
-            grossPayInr = grossPay,
-            fuelCostInr = fuelCost,
-            netPayInr = netPay,
-            competingRidersCount = 2,
-            status = OrderStatus.INCOMING.name,
-            isSimulatedSample = false
+            profile = profile,
+            fallbackAppLabel = displayName
         )
     }
 
@@ -192,6 +179,8 @@ abstract class RuleDrivenDeliveryAdapter(
     override fun markDelivered(): ActionDispatchResult = dispatchRuleAction("delivered", RiderAppAction.DELIVERED)
     override fun openCall(): ActionDispatchResult = dispatchRuleAction("call_customer", RiderAppAction.CALL_CUSTOMER)
     override fun openChat(): ActionDispatchResult = dispatchRuleAction("chat_customer", RiderAppAction.CHAT_CUSTOMER)
+    override fun goOnline(): ActionDispatchResult = dispatchRuleAction("go_online", RiderAppAction.GO_ONLINE)
+    override fun goOffline(): ActionDispatchResult = dispatchRuleAction("go_offline", RiderAppAction.GO_OFFLINE)
 
     override fun sendChat(text: String): ActionDispatchResult {
         if (rules.needsInspectorLog) {
@@ -215,10 +204,17 @@ abstract class RuleDrivenDeliveryAdapter(
             return notConnectedResult(fallbackAction.displayLabel)
         }
         val rule = rules.actions[ruleKey]
+        val dynamicHint = ConnectorRuntimeBridge.latestDetectedActionHint(fallbackAction)
+        val mergedLabels = buildList {
+            if (!dynamicHint.isNullOrBlank()) add(dynamicHint)
+            addAll(rule?.labels.orEmpty())
+            addAll(fallbackAction.buttonKeywords)
+        }.distinct()
         return ConnectorRuntimeBridge.dispatchActionWithRules(
             action = fallbackAction,
-            candidateLabels = rule?.labels.orEmpty(),
-            candidateViewIds = rule?.viewIds.orEmpty()
+            candidateLabels = mergedLabels,
+            candidateViewIds = rule?.viewIds.orEmpty(),
+            targetPackageName = rules.packageName.takeIf { it.isNotBlank() && it != "*" }
         )
     }
 

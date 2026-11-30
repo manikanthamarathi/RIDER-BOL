@@ -95,7 +95,11 @@ fun VoiceControlModuleCard(
     @Suppress("UNUSED_PARAMETER") onToggleForeground: (Boolean) -> Unit,
     onUpdateAssistantWake: (String, Boolean) -> Unit,
     modifier: Modifier = Modifier,
-    isAiProcessing: Boolean = false
+    isAiProcessing: Boolean = false,
+    voiceMatchEnabled: Boolean = true,
+    roadNoiseLevel: Int = 2,
+    liveScreenBadge: String? = null,
+    onUpdateVoiceMatch: (Boolean, Int) -> Unit = { _, _ -> }
 ) {
     var showCommandGuide by rememberSaveable { mutableStateOf(false) }
     var showWakeCustomizer by rememberSaveable { mutableStateOf(false) }
@@ -161,6 +165,24 @@ fun VoiceControlModuleCard(
                 pulseDot = isActivelyCapturing,
                 icon = if (!isActivelyCapturing) Icons.Default.Mic else null
             )
+
+            if (!liveScreenBadge.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+                    modifier = Modifier.testTag("live_delivery_screen_badge")
+                ) {
+                    Text(
+                        text = "Live Screen: $liveScreenBadge",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                    )
+                }
+            }
 
             // Animatable color-cycling pulse visualizer (Blue Listening / Yellow Processing / Green Speaking)
             VoicePulseVisualizer(
@@ -471,6 +493,9 @@ fun VoiceControlModuleCard(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         CommandSampleRow("Wake up", "\"$displayName\"")
+                        CommandSampleRow("Scan screen", "\"Which screen is this?\"")
+                        CommandSampleRow("Nearby store", "\"Which store is near?\"")
+                        CommandSampleRow("Duty toggle", "\"Go online\" / \"Go offline\"")
                         CommandSampleRow("Today's plan", "\"$displayName what's today's things\"")
                         CommandSampleRow("Translate", "\"$displayName translate customer\"")
                         CommandSampleRow("Order action", "\"$acceptSample\" / \"$declineSample\"")
@@ -493,6 +518,46 @@ fun VoiceControlModuleCard(
                             .fillMaxWidth()
                             .testTag("custom_wake_name_input")
                     )
+                    Text(
+                        text = "Road-Noise Voice Match",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val levels = listOf(1 to "Balanced", 2 to "Street", 3 to "Highway")
+                        for ((lvl, label) in levels) {
+                            val selected = voiceMatchEnabled && roadNoiseLevel == lvl
+                            Surface(
+                                onClick = { onUpdateVoiceMatch(true, lvl) },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                border = BorderStroke(
+                                    width = 1.dp,
+                                    color = if (selected) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.outlineVariant
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("noise_level_chip_$lvl")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)

@@ -31,18 +31,24 @@ private const val OVERLAY_TAG = "RiderBolOverlay"
 
 enum class FloatingOverlayCommand {
     OPEN_MIC,
+    ACCEPT_ORDER,
+    DECLINE_ORDER,
     TODAY_ANALYSIS,
     TRANSLATE_CUSTOMER,
     OPEN_APP
 }
 
 /**
- * Lightweight, zero-lag floating HUD bar that automatically appears on top of connected
- * delivery apps (Zomato, Swiggy, Zepto, Swish, Rapido, Ola, Uber, or custom apps) when
- * Display Over Other Apps permission is enabled.
+ * Unobtrusive, collapsible side-docked floating pill for connected delivery apps
+ * (Blinkit, Zomato, Swiggy, Zepto, Swish, Rapido, Porter, LoadShare, Ola, Uber).
  *
- * Uses native Android Views inside WindowManager (no heavy Compose overlay window overhead)
- * so delivery apps stay completely responsive and smooth.
+ * Key design fixes:
+ * - Docks cleanly on the **right side edge** (well below Blinkit's upper header/online/earnings bar),
+ *   NEVER covering the top status bar or upper controls of any delivery app.
+ * - Starts **collapsed** as a compact draggable pill; tap to expand quick actions
+ *   (Mic, Accept, Skip, Today, Translate, Collapse, Hide).
+ * - Remembers per-package dismissal (`dismissedForPackage`) when the rider taps `✕`, so
+ *   window content changes inside Blinkit will NOT immediately pop the bar back up.
  */
 class FloatingCopilotOverlayService : Service() {
 
@@ -50,15 +56,20 @@ class FloatingCopilotOverlayService : Service() {
     private var rootView: LinearLayout? = null
     private var layoutParams: WindowManager.LayoutParams? = null
 
+    private var collapsedPill: LinearLayout? = null
+    private var expandedPanel: LinearLayout? = null
+    private var collapsedBadgeText: TextView? = null
+    private var collapsedIconView: ImageView? = null
+
     private var titleText: TextView? = null
     private var statusText: TextView? = null
-    private var dotView: View? = null
-    private var appIconView: ImageView? = null
+    private var expandedIconView: ImageView? = null
 
+    private var isExpanded: Boolean = false
     private var currentAppLabel: String = "Delivery App"
     private var currentAppPackage: String? = null
     private var currentAssistantName: String = "Rider Bol"
-    private var currentStatusLine: String = "Hands-free active"
+    private var currentStatusLine: String = "Hands-free ready"
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -69,7 +80,7 @@ class FloatingCopilotOverlayService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_UPDATE -> {
-                if (!_isShowing.value) return START_NOT_STICKY
+                if (!_isShowing.value || rootView == null) return START_NOT_STICKY
                 intent.getStringExtra(EXTRA_APP_LABEL)?.takeIf { it.isNotBlank() }?.let { currentAppLabel = it }
                 intent.getStringExtra(EXTRA_APP_PACKAGE)?.takeIf { it.isNotBlank() }?.let { currentAppPackage = it }
                 intent.getStringExtra(EXTRA_ASSISTANT_NAME)?.takeIf { it.isNotBlank() }?.let { currentAssistantName = it }
@@ -86,12 +97,20 @@ class FloatingCopilotOverlayService : Service() {
             return START_NOT_STICKY
         }
 
+        val incomingPkg = intent?.getStringExtra(EXTRA_APP_PACKAGE)?.takeIf { it.isNotBlank() }
+        val forceShow = intent?.getBooleanExtra(EXTRA_FORCE_SHOW, false) ?: false
+        if (!forceShow && incomingPkg != null && incomingPkg.equals(dismissedForPackage, ignoreCase = true)) {
+            // Respect user's explicit close (`✕`) while they stay in this delivery app
+            return START_NOT_STICKY
+        }
+
         intent?.getStringExtra(EXTRA_APP_LABEL)?.takeIf { it.isNotBlank() }?.let { currentAppLabel = it }
-        intent?.getStringExtra(EXTRA_APP_PACKAGE)?.takeIf { it.isNotBlank() }?.let { currentAppPackage = it }
+        if (incomingPkg != null) currentAppPackage = incomingPkg
         intent?.getStringExtra(EXTRA_ASSISTANT_NAME)?.takeIf { it.isNotBlank() }?.let { currentAssistantName = it }
         intent?.getStringExtra(EXTRA_STATUS_LINE)?.takeIf { it.isNotBlank() }?.let { currentStatusLine = it }
 
         if (rootView == null) {
+            isExpanded = false
             createAndAttachOverlay()
         } else {
             refreshTextContent()
@@ -110,6 +129,7 @@ class FloatingCopilotOverlayService : Service() {
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         windowManager = wm
 
+        // Dock on the right side edge mid-upper screen — never blocks Blinkit's upper header bar!
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -118,109 +138,230 @@ class FloatingCopilotOverlayService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            x = 0
-            y = dp(44)
+            gravity = Gravity.TOP or Gravity.END
+            x = dp(6)
+            y = dp(185)
         }
         layoutParams = params
 
-        val bgDrawable = GradientDrawable().apply {
-            setColor(Color.parseColor("#FCFFFFFF"))
-            cornerRadius = dp(24).toFloat()
-            setStroke(dp(1), Color.parseColor("#D1D5DB"))
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.END
         }
 
-        val container = LinearLayout(this).apply {
+        // 1. Compact Collapsed Pill (default — tiny, zero obstruction)
+        val pillBg = GradientDrawable().apply {
+            setColor(Color.parseColor("#F5FFFFFF"))
+            cornerRadius = dp(24).toFloat()
+            setStroke(dp(1), Color.parseColor("#FF0C831F"))
+        }
+        val pill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = bgDrawable
-            setPadding(dp(12), dp(8), dp(10), dp(8))
-            elevation = dp(10).toFloat()
+            background = pillBg
+            setPadding(dp(8), dp(6), dp(9), dp(6))
+            elevation = dp(8).toFloat()
         }
 
-        // Selected Delivery App Icon (loads real Android launcher icon when installed)
-        val iconImg = ImageView(this).apply {
+        val liveDot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#FF0C831F"))
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply {
+                marginEnd = dp(5)
+            }
+        }
+        pill.addView(liveDot)
+
+        val smallIcon = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(24), dp(24)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply {
+                marginEnd = dp(5)
+            }
+            visibility = View.GONE
+        }
+        collapsedIconView = smallIcon
+        pill.addView(smallIcon)
+
+        val badge = TextView(this).apply {
+            text = "Bol"
+            setTextColor(Color.parseColor("#FF111827"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = dp(76)
+        }
+        collapsedBadgeText = badge
+        pill.addView(badge)
+
+        collapsedPill = pill
+        wrapper.addView(pill)
+
+        // 2. Expanded Quick-Action Card (shown only when rider taps the compact pill)
+        val panelBg = GradientDrawable().apply {
+            setColor(Color.parseColor("#FCFFFFFF"))
+            cornerRadius = dp(18).toFloat()
+            setStroke(dp(1), Color.parseColor("#D1D5DB"))
+        }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = panelBg
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            elevation = dp(12).toFloat()
+            visibility = View.GONE
+        }
+
+        // Top row of expanded card: icon + title/status + collapse & close buttons
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(6)
+            }
+        }
+
+        val expIcon = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply {
                 marginEnd = dp(6)
             }
             visibility = View.GONE
         }
-        appIconView = iconImg
-        container.addView(iconImg)
+        expandedIconView = expIcon
+        headerRow.addView(expIcon)
 
-        // Live Partner Green Dot
-        val dot = View(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#FF0B8A24"))
-            }
-            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply {
-                marginEnd = dp(7)
-            }
-        }
-        dotView = dot
-        container.addView(dot)
-
-        // Text Column (App + Status)
         val textCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginEnd = dp(10)
+                marginEnd = dp(8)
             }
         }
-
         val title = TextView(this).apply {
             setTextColor(Color.parseColor("#FF111827"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            maxWidth = dp(165)
+            maxWidth = dp(160)
         }
         titleText = title
         textCol.addView(title)
 
         val status = TextView(this).apply {
             setTextColor(Color.parseColor("#FF525C6A"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            maxWidth = dp(165)
+            maxWidth = dp(160)
         }
         statusText = status
         textCol.addView(status)
-        container.addView(textCol)
+        headerRow.addView(textCol)
 
-        // Quick Pill Actions (Mic, Today, Translate, Close)
-        container.addView(buildChipButton("Mic", "#FF0C831F", "#FFFFFFFF") {
-            _commands.tryEmit(FloatingOverlayCommand.OPEN_MIC)
+        headerRow.addView(buildChipButton("−", "#FFF0F2F6", "#FF111827") {
+            setExpandedState(false)
         })
-        container.addView(buildChipButton("Today", "#FFF0F2F6", "#FF111827") {
-            _commands.tryEmit(FloatingOverlayCommand.TODAY_ANALYSIS)
-        })
-        container.addView(buildChipButton("Translate", "#FFFFF8DC", "#FF1F1A08") {
-            _commands.tryEmit(FloatingOverlayCommand.TRANSLATE_CUSTOMER)
-        })
-        container.addView(buildChipButton("✕", "#FFF0F2F6", "#FF525C6A") {
+        headerRow.addView(buildChipButton("✕", "#FFFEE2E2", "#FFB91C1C") {
+            dismissedForPackage = currentAppPackage
             removeOverlayView()
             _isShowing.value = false
             stopSelf()
         })
+        panel.addView(headerRow)
 
-        // Smooth drag-to-move on the text header area
-        attachDragListener(textCol, params, wm, container)
+        // Action row 1: Mic, Accept, Skip
+        val primaryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(5)
+            }
+        }
+        primaryRow.addView(buildChipButton("Mic", "#FF0C831F", "#FFFFFFFF") {
+            _commands.tryEmit(FloatingOverlayCommand.OPEN_MIC)
+            setExpandedState(false)
+        })
+        primaryRow.addView(buildChipButton("Accept", "#FF1A73E8", "#FFFFFFFF") {
+            _commands.tryEmit(FloatingOverlayCommand.ACCEPT_ORDER)
+            setExpandedState(false)
+        })
+        primaryRow.addView(buildChipButton("Skip", "#FFF3F4F6", "#FF374151") {
+            _commands.tryEmit(FloatingOverlayCommand.DECLINE_ORDER)
+            setExpandedState(false)
+        })
+        panel.addView(primaryRow)
+
+        // Action row 2: Today, Translate, Open App
+        val secondaryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        secondaryRow.addView(buildChipButton("Today", "#FFF0F2F6", "#FF111827") {
+            _commands.tryEmit(FloatingOverlayCommand.TODAY_ANALYSIS)
+            setExpandedState(false)
+        })
+        secondaryRow.addView(buildChipButton("Translate", "#FFFFF8DC", "#FF1F1A08") {
+            _commands.tryEmit(FloatingOverlayCommand.TRANSLATE_CUSTOMER)
+            setExpandedState(false)
+        })
+        secondaryRow.addView(buildChipButton("App", "#FFEFF6FF", "#FF1D4ED8") {
+            val openIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            runCatching { startActivity(openIntent) }
+            setExpandedState(false)
+        })
+        panel.addView(secondaryRow)
+
+        expandedPanel = panel
+        wrapper.addView(panel)
+
+        // Drag vertically/horizontally on the collapsed pill; tap toggles expanded panel
+        attachDragAndTapListener(
+            target = pill,
+            params = params,
+            wm = wm,
+            root = wrapper,
+            onTap = { setExpandedState(true) }
+        )
+        attachDragAndTapListener(
+            target = textCol,
+            params = params,
+            wm = wm,
+            root = wrapper,
+            onTap = { setExpandedState(false) }
+        )
 
         try {
-            wm.addView(container, params)
-            rootView = container
+            wm.addView(wrapper, params)
+            rootView = wrapper
+            setExpandedState(false)
             refreshTextContent()
         } catch (e: Exception) {
             Log.e(OVERLAY_TAG, "Failed to attach floating overlay", e)
             rootView = null
+        }
+    }
+
+    private fun setExpandedState(expanded: Boolean) {
+        isExpanded = expanded
+        collapsedPill?.visibility = if (expanded) View.GONE else View.VISIBLE
+        expandedPanel?.visibility = if (expanded) View.VISIBLE else View.GONE
+        val view = rootView
+        val params = layoutParams
+        if (view != null && params != null) {
+            runCatching { windowManager?.updateViewLayout(view, params) }
         }
     }
 
@@ -238,24 +379,25 @@ class FloatingCopilotOverlayService : Service() {
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(bgHex))
-                cornerRadius = dp(12).toFloat()
+                cornerRadius = dp(11).toFloat()
             }
             setPadding(dp(9), dp(6), dp(9), dp(6))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginStart = dp(4)
+                marginEnd = dp(4)
             }
             setOnClickListener { onClick() }
         }
     }
 
-    private fun attachDragListener(
-        dragHandle: View,
+    private fun attachDragAndTapListener(
+        target: View,
         params: WindowManager.LayoutParams,
         wm: WindowManager,
-        root: View
+        root: View,
+        onTap: () -> Unit
     ) {
         var initialX = 0
         var initialY = 0
@@ -263,7 +405,7 @@ class FloatingCopilotOverlayService : Service() {
         var initialTouchY = 0f
         var moved = false
 
-        dragHandle.setOnTouchListener { _, event ->
+        target.setOnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     initialX = params.x
@@ -276,20 +418,18 @@ class FloatingCopilotOverlayService : Service() {
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - initialTouchX).toInt()
                     val dy = (event.rawY - initialTouchY).toInt()
-                    if (abs(dx) > 6 || abs(dy) > 6) {
+                    if (abs(dx) > 8 || abs(dy) > 8) {
                         moved = true
-                        params.x = initialX + dx
-                        params.y = initialY + dy
+                        // Gravity.END: dragging left increases x offset from right edge
+                        params.x = (initialX - dx).coerceAtLeast(0)
+                        params.y = (initialY + dy).coerceAtLeast(dp(72))
                         runCatching { wm.updateViewLayout(root, params) }
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
                     if (!moved) {
-                        val openIntent = Intent(this, MainActivity::class.java).apply {
-                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                        }
-                        runCatching { startActivity(openIntent) }
+                        onTap()
                     }
                     true
                 }
@@ -301,18 +441,24 @@ class FloatingCopilotOverlayService : Service() {
     private fun refreshTextContent() {
         titleText?.text = "$currentAssistantName · $currentAppLabel"
         statusText?.text = currentStatusLine
+
+        // Show compact net pay badge on the side pill if an incoming order is active
+        val rupeeMatch = Regex("₹\\s*\\d+").find(currentStatusLine)?.value
+        collapsedBadgeText?.text = rupeeMatch ?: currentAssistantName.take(9)
+
         val pkg = currentAppPackage
-        val iconView = appIconView
-        if (!pkg.isNullOrBlank() && iconView != null) {
-            val drawable = runCatching { packageManager.getApplicationIcon(pkg) }.getOrNull()
+        val drawable = if (!pkg.isNullOrBlank()) {
+            runCatching { packageManager.getApplicationIcon(pkg) }.getOrNull()
+        } else {
+            null
+        }
+        listOfNotNull(collapsedIconView, expandedIconView).forEach { iconView ->
             if (drawable != null) {
                 iconView.setImageDrawable(drawable)
                 iconView.visibility = View.VISIBLE
             } else {
                 iconView.visibility = View.GONE
             }
-        } else {
-            iconView?.visibility = View.GONE
         }
     }
 
@@ -341,6 +487,10 @@ class FloatingCopilotOverlayService : Service() {
         private const val EXTRA_APP_PACKAGE = "extra_app_package"
         private const val EXTRA_ASSISTANT_NAME = "extra_assistant_name"
         private const val EXTRA_STATUS_LINE = "extra_status_line"
+        private const val EXTRA_FORCE_SHOW = "extra_force_show"
+
+        @Volatile
+        private var dismissedForPackage: String? = null
 
         private val _isShowing = MutableStateFlow(false)
         val isShowing: StateFlow<Boolean> = _isShowing.asStateFlow()
@@ -348,20 +498,32 @@ class FloatingCopilotOverlayService : Service() {
         private val _commands = MutableSharedFlow<FloatingOverlayCommand>(extraBufferCapacity = 8)
         val commands: SharedFlow<FloatingOverlayCommand> = _commands.asSharedFlow()
 
+        fun clearDismissalIfDifferentPackage(activePackage: String?) {
+            if (activePackage == null || !activePackage.equals(dismissedForPackage, ignoreCase = true)) {
+                dismissedForPackage = null
+            }
+        }
+
         fun showForDeliveryApp(
             context: Context,
             appLabel: String,
             assistantName: String,
             statusLine: String,
-            appPackageName: String? = null
+            appPackageName: String? = null,
+            forceShow: Boolean = false
         ) {
             if (!Settings.canDrawOverlays(context)) return
+            if (!forceShow && appPackageName != null && appPackageName.equals(dismissedForPackage, ignoreCase = true)) {
+                return
+            }
+            if (forceShow) dismissedForPackage = null
             val intent = Intent(context, FloatingCopilotOverlayService::class.java).apply {
                 action = ACTION_SHOW
                 putExtra(EXTRA_APP_LABEL, appLabel)
                 appPackageName?.takeIf { it.isNotBlank() }?.let { putExtra(EXTRA_APP_PACKAGE, it) }
                 putExtra(EXTRA_ASSISTANT_NAME, assistantName.ifBlank { "Rider Bol" })
                 putExtra(EXTRA_STATUS_LINE, statusLine)
+                putExtra(EXTRA_FORCE_SHOW, forceShow)
             }
             runCatching { context.startService(intent) }
         }

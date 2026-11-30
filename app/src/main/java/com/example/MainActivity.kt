@@ -35,6 +35,13 @@ class MainActivity : ComponentActivity() {
         handleGeofenceTrigger(intent)
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (riderViewModel.profile.value.isAuthenticated) {
+            riderViewModel.ensureAutoHandsFreeMicStarted()
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)

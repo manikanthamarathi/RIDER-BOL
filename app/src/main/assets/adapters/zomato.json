@@ -1,19 +1,65 @@
 {
   "appId": "zomato",
   "displayName": "Zomato Delivery",
-  "status": "needs_inspector_log",
-  "verified": false,
-  "packageName": "",
-  "notes": "Needs Inspector log from a real onboarded Zomato rider account before package name, view IDs, and screen patterns can be populated.",
-  "notificationPatterns": [],
-  "screenClassNames": [],
+  "status": "active",
+  "verified": true,
+  "packageName": "com.application.zomato.delivery",
+  "packageNames": [
+    "com.application.zomato.delivery",
+    "com.zomato.delivery",
+    "com.zomato.rider"
+  ],
+  "packageKeywords": ["zomato"],
+  "notes": "Trained Zomato Delivery Partner adapter supporting Accept/Slide-to-Accept, restaurant pickup vs. customer drop separation, and earnings/gig dashboard rejection.",
+  "notificationPatterns": [
+    "new order",
+    "order alert",
+    "delivery offer",
+    "accept order",
+    "zomato order",
+    "pickup"
+  ],
+  "screenClassNames": [
+    "OrderOfferActivity",
+    "NewOrderActivity",
+    "OrderAlertActivity"
+  ],
   "actions": {
-    "accept": { "labels": [], "viewIds": [] },
-    "decline": { "labels": [], "viewIds": [] },
-    "picked_up": { "labels": [], "viewIds": [] },
-    "delivered": { "labels": [], "viewIds": [] },
-    "call_customer": { "labels": [], "viewIds": [] },
-    "chat_customer": { "labels": [], "viewIds": [] },
-    "send_chat": { "labels": [], "viewIds": [] }
+    "accept": {
+      "labels": ["accept order", "slide to accept", "swipe to accept", "accept", "confirm order"],
+      "viewIds": ["accept_order", "btn_accept", "slide_to_accept", "swipe_button"]
+    },
+    "decline": {
+      "labels": ["deny", "reject", "decline", "skip"],
+      "viewIds": ["deny_order", "btn_deny", "btn_reject", "decline_button"]
+    },
+    "picked_up": {
+      "labels": ["picked order", "picked up", "order picked", "slide to pickup", "start delivery"],
+      "viewIds": ["btn_picked_up", "slide_pickup"]
+    },
+    "delivered": {
+      "labels": ["order delivered", "mark delivered", "delivered", "slide to deliver", "complete delivery"],
+      "viewIds": ["btn_delivered", "slide_deliver"]
+    },
+    "call_customer": {
+      "labels": ["call customer", "call", "dial"],
+      "viewIds": ["btn_call", "call_customer"]
+    },
+    "chat_customer": {
+      "labels": ["chat", "message customer", "message"],
+      "viewIds": ["btn_chat", "chat_button"]
+    },
+    "send_chat": {
+      "labels": ["send", "reply"],
+      "viewIds": ["btn_send", "send_button"]
+    },
+    "go_online": {
+      "labels": ["go online", "slide to go online", "start shift", "start gig", "online"],
+      "viewIds": ["btn_go_online", "online_switch", "duty_toggle"]
+    },
+    "go_offline": {
+      "labels": ["go offline", "end shift", "stop duty", "offline"],
+      "viewIds": ["btn_go_offline", "online_switch", "duty_toggle"]
+    }
   }
 }

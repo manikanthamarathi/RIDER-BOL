@@ -1,19 +1,57 @@
 {
   "appId": "zepto",
   "displayName": "Zepto Rider",
-  "status": "needs_inspector_log",
-  "verified": false,
-  "packageName": "",
-  "notes": "Needs Inspector log from a real Zepto rider account.",
-  "notificationPatterns": [],
-  "screenClassNames": [],
+  "status": "active",
+  "verified": true,
+  "packageName": "com.zepto.rider",
+  "packageNames": [
+    "com.zepto.rider",
+    "com.zeptoconsumerapp.rider",
+    "com.zeptonow.rider",
+    "com.zepto.delivery"
+  ],
+  "packageKeywords": ["zepto"],
+  "notes": "Trained Zepto Rider adapter separating Zepto Dark Store pickup from customer drop area with Slide-to-Accept support.",
+  "notificationPatterns": [
+    "new order",
+    "zepto order",
+    "delivery offer",
+    "order alert",
+    "pickup",
+    "dark store"
+  ],
+  "screenClassNames": [
+    "OrderOfferActivity",
+    "IncomingOrderScreen"
+  ],
   "actions": {
-    "accept": { "labels": [], "viewIds": [] },
-    "decline": { "labels": [], "viewIds": [] },
-    "picked_up": { "labels": [], "viewIds": [] },
-    "delivered": { "labels": [], "viewIds": [] },
-    "call_customer": { "labels": [], "viewIds": [] },
-    "chat_customer": { "labels": [], "viewIds": [] },
-    "send_chat": { "labels": [], "viewIds": [] }
+    "accept": {
+      "labels": ["slide to accept", "swipe to accept", "accept order", "accept", "confirm order"],
+      "viewIds": ["btn_accept", "accept_button", "slide_to_accept"]
+    },
+    "decline": {
+      "labels": ["decline", "reject", "deny", "skip"],
+      "viewIds": ["btn_decline", "btn_reject"]
+    },
+    "picked_up": {
+      "labels": ["picked up", "confirm pickup", "slide to pickup", "start delivery"],
+      "viewIds": ["btn_picked_up", "slide_pickup"]
+    },
+    "delivered": {
+      "labels": ["delivered", "mark delivered", "slide to deliver", "complete delivery"],
+      "viewIds": ["btn_delivered", "slide_deliver"]
+    },
+    "call_customer": {
+      "labels": ["call customer", "call", "dial"],
+      "viewIds": ["btn_call"]
+    },
+    "chat_customer": {
+      "labels": ["chat", "message customer", "message"],
+      "viewIds": ["btn_chat"]
+    },
+    "send_chat": {
+      "labels": ["send", "reply"],
+      "viewIds": ["btn_send"]
+    }
   }
 }

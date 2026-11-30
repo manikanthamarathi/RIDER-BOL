@@ -60,6 +60,21 @@ sealed interface ShiftCoachUiState {
     data class Error(val message: String, val fallback: AiShiftCoachInsight) : ShiftCoachUiState
 }
 
+data class AiDeliveryScreenAnalysis(
+    val isRealOrderOffer: Boolean,
+    val screenType: String,
+    val storeName: String,
+    val storePickupAddress: String,
+    val customerDropArea: String,
+    val orderPayoutInr: Double,
+    val totalDistanceKm: Double,
+    val estimatedMinutes: Int,
+    val acceptButtonText: String,
+    val isSlideToAccept: Boolean,
+    val declineButtonText: String,
+    val confidence: Double
+)
+
 sealed interface AiResponseState {
     data object Idle : AiResponseState
     data object Loading : AiResponseState
@@ -112,6 +127,120 @@ class RiderAiService {
                 responseSchema = shiftCoachSchema
             }
         )
+    }
+
+    private val deliveryScreenSchema by lazy {
+        Schema.obj(
+            properties = mapOf(
+                "isRealOrderOffer" to Schema.boolean(
+                    description = "True ONLY if this screen is an active incoming delivery order offer waiting to be accepted. False for Home, Earnings, Wallet, Cash-in-hand, Incentives, Order History, Settings, or already-accepted deliveries."
+                ),
+                "screenType" to Schema.enumeration(
+                    values = listOf("INCOMING_OFFER", "ACTIVE_PICKUP", "ACTIVE_DROP", "DASHBOARD_OR_EARNINGS", "OTHER"),
+                    description = "Classification of the delivery partner app screen"
+                ),
+                "storeName" to Schema.string(
+                    description = "Name of the store, Blinkit dark store, or restaurant to pick up from (empty if not an offer)"
+                ),
+                "storePickupAddress" to Schema.string(
+                    description = "Street/locality pickup address of the store or dark store (no customer PII)"
+                ),
+                "customerDropArea" to Schema.string(
+                    description = "Customer drop neighborhood/area/landmark only (no phone numbers, flat numbers, or full customer names)"
+                ),
+                "orderPayoutInr" to Schema.double(
+                    description = "Payout in INR for THIS single order only (ignore today's total earnings, wallet balance, COD cash to collect, order ID, or timer)"
+                ),
+                "totalDistanceKm" to Schema.double(
+                    description = "Total trip distance in km (sum pickup km + drop km if both shown)"
+                ),
+                "estimatedMinutes" to Schema.integer(
+                    description = "Estimated total delivery duration in minutes"
+                ),
+                "acceptButtonText" to Schema.string(
+                    description = "Exact text of the Accept button or Slide-to-Accept bar on screen"
+                ),
+                "isSlideToAccept" to Schema.boolean(
+                    description = "True if accepting requires sliding/swiping a slider bar instead of a simple tap"
+                ),
+                "declineButtonText" to Schema.string(
+                    description = "Exact text of the Decline/Reject/Deny/Skip button if visible"
+                ),
+                "confidence" to Schema.double(
+                    description = "Confidence from 0.0 to 1.0"
+                )
+            )
+        )
+    }
+
+    private val deliveryScreenAnalyzerModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.5-flash-lite",
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = deliveryScreenSchema
+            }
+        )
+    }
+
+    /**
+     * Fast Gemini 3.5 Flash-Lite structured JSON analyzer trained on Indian delivery partner apps
+     * (Blinkit Partner, Zomato, Swiggy/Instamart, Zepto, Swish, Rapido, Porter, LoadShare, Ola, Uber).
+     * Separates real incoming order offers from Earnings/Wallet/Home dashboards, distinguishes
+     * Store/Dark-Store pickup address from Customer drop location, ignores noise numbers (COD,
+     * today's earnings, order ID, timers), and identifies exact Accept / Slide-to-Accept controls.
+     */
+    suspend fun analyzeDeliveryScreenOffer(
+        platformName: String,
+        packageName: String,
+        visibleTexts: List<String>,
+        clickableLabels: List<String>,
+        cityHint: String
+    ): AiDeliveryScreenAnalysis? {
+        val safeTexts = visibleTexts
+            .map { RiderRepository.sanitizePersonalInfo(it).trim() }
+            .filter { it.isNotBlank() }
+            .take(36)
+        val safeButtons = clickableLabels
+            .map { RiderRepository.sanitizePersonalInfo(it).trim() }
+            .filter { it.isNotBlank() }
+            .take(18)
+
+        if (safeTexts.isEmpty() && safeButtons.isEmpty()) return null
+
+        val prompt = """
+            You are an expert screen analyzer trained on Indian delivery partner Android apps:
+            Blinkit Delivery Partner (Dark Store pickup -> Customer drop, often Slide-to-Accept), Zomato Delivery, Swiggy / Instamart, Zepto Rider, Swish, Rapido Captain, Porter Partner, LoadShare, Ola Driver, and Uber Driver.
+
+            App: $platformName ($packageName), City: $cityHint
+            Clickable controls: ${safeButtons.joinToString(" | ").ifBlank { "None" }}
+            Visible screen text (top to bottom):
+            ${safeTexts.mapIndexed { idx, line -> "${idx + 1}. $line" }.joinToString("\n")}
+
+            Strict rules:
+            1. Set isRealOrderOffer=false for Home/Online/Searching screens, Today's/Weekly Earnings, Wallet/Cash-in-Hand/Floating Cash, Incentives, Rate Card, Order History, Shift Booking, or already-accepted deliveries.
+            2. For real incoming offers, NEVER confuse today's earnings, wallet balance, COD/collect cash, bill total, order ID, OTP, item count, or countdown timer with orderPayoutInr.
+            3. Clearly separate the Store / Blinkit Dark Store name and pickup address from the Customer drop area/locality.
+            4. If pickup distance and drop distance are shown separately (e.g., 0.8 km + 2.1 km or 800 m + 2.1 km), sum them for totalDistanceKm.
+            5. Identify exact acceptButtonText and whether it is a slide/swipe bar (isSlideToAccept=true).
+            Return strict JSON matching the schema.
+        """.trimIndent()
+
+        return try {
+            val response = withTimeout(30_000L) {
+                deliveryScreenAnalyzerModel.generateContent(prompt)
+            }
+            val raw = response.text?.trim().orEmpty()
+            if (raw.isBlank()) null else parseDeliveryScreenAnalysisJson(raw)
+        } catch (e: TimeoutCancellationException) {
+            Log.w(TAG, "Gemini delivery screen analysis timed out")
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Gemini delivery screen analysis unavailable: ${e.localizedMessage}")
+            null
+        }
     }
 
     /**
@@ -341,8 +470,8 @@ class RiderAiService {
         val prompt = """
             You are Rider Bol, a hands-free voice co-pilot for Indian delivery riders.
             Speak an ultra-clear order brief strictly in ${language.englishName} (${language.nativeName}).
-            Include: platform (${order.platformName}), restaurant (${order.restaurantName}), distance (${order.distanceKm} km), traffic (${order.trafficLevel}), gross pay (Rs ${order.grossPayInr.roundToInt()}), net pay after fuel (Rs ${order.netPayInr.roundToInt()}), time (${order.estimatedMinutes} mins), competing riders (${order.competingRidersCount}), and ask whether to Accept or Skip based on min net pay target Rs ${profile.autoAcceptMinNetPayInr.roundToInt()}.
-            Output plain spoken text only (max 48 words, no markdown or bullets).
+            Include: platform (${order.platformName}), store/pickup (${order.restaurantName}, ${order.pickupArea}), drop area (${order.dropArea}), distance (${order.distanceKm} km), traffic (${order.trafficLevel}), gross pay (Rs ${order.grossPayInr.roundToInt()}), net pay after fuel (Rs ${order.netPayInr.roundToInt()}), time (${order.estimatedMinutes} mins), and ask whether to Accept or Skip based on min net pay target Rs ${profile.autoAcceptMinNetPayInr.roundToInt()}.
+            Output plain spoken text only (max 52 words, no markdown or bullets).
         """.trimIndent()
         return runUnaryGeneration(prompt, offlineFallback = buildOfflineOrderFallback(order, profile))
     }
@@ -524,6 +653,26 @@ class RiderAiService {
                 spokenCoaching = json.optString("spokenCoaching").ifBlank { fallback.spokenCoaching },
                 isOfflineFallback = false
             )
+        }
+
+        internal fun parseDeliveryScreenAnalysisJson(rawJson: String): AiDeliveryScreenAnalysis? {
+            return runCatching {
+                val json = JSONObject(rawJson)
+                AiDeliveryScreenAnalysis(
+                    isRealOrderOffer = json.optBoolean("isRealOrderOffer", false),
+                    screenType = json.optString("screenType", "OTHER"),
+                    storeName = RiderRepository.sanitizePersonalInfo(json.optString("storeName", "")).trim(),
+                    storePickupAddress = RiderRepository.sanitizePersonalInfo(json.optString("storePickupAddress", "")).trim(),
+                    customerDropArea = RiderRepository.sanitizePersonalInfo(json.optString("customerDropArea", "")).trim(),
+                    orderPayoutInr = json.optDouble("orderPayoutInr", 0.0).takeIf { !it.isNaN() && it in 0.0..2000.0 } ?: 0.0,
+                    totalDistanceKm = json.optDouble("totalDistanceKm", 0.0).takeIf { !it.isNaN() && it in 0.0..80.0 } ?: 0.0,
+                    estimatedMinutes = json.optInt("estimatedMinutes", 0).coerceIn(0, 180),
+                    acceptButtonText = json.optString("acceptButtonText", "").trim(),
+                    isSlideToAccept = json.optBoolean("isSlideToAccept", false),
+                    declineButtonText = json.optString("declineButtonText", "").trim(),
+                    confidence = json.optDouble("confidence", 0.0).coerceIn(0.0, 1.0)
+                )
+            }.getOrNull()
         }
 
         internal fun buildOfflineShiftCoachFallback(

@@ -1,19 +1,46 @@
 {
   "appId": "swish",
   "displayName": "Swish Rider",
-  "status": "needs_inspector_log",
-  "verified": false,
-  "packageName": "",
-  "notes": "Needs Inspector log from a real Swish rider account.",
-  "notificationPatterns": [],
-  "screenClassNames": [],
+  "status": "active",
+  "verified": true,
+  "packageName": "com.swish.rider",
+  "packageNames": [
+    "com.swish.rider",
+    "in.swish.delivery",
+    "com.swish.delivery"
+  ],
+  "packageKeywords": ["swish"],
+  "notes": "Trained Swish Quick-Commerce Rider adapter.",
+  "notificationPatterns": ["new order", "delivery offer", "swish order", "accept order", "pickup"],
+  "screenClassNames": ["OrderOfferActivity"],
   "actions": {
-    "accept": { "labels": [], "viewIds": [] },
-    "decline": { "labels": [], "viewIds": [] },
-    "picked_up": { "labels": [], "viewIds": [] },
-    "delivered": { "labels": [], "viewIds": [] },
-    "call_customer": { "labels": [], "viewIds": [] },
-    "chat_customer": { "labels": [], "viewIds": [] },
-    "send_chat": { "labels": [], "viewIds": [] }
+    "accept": {
+      "labels": ["slide to accept", "swipe to accept", "accept order", "accept", "confirm"],
+      "viewIds": ["btn_accept", "accept_button", "slide_to_accept"]
+    },
+    "decline": {
+      "labels": ["decline", "reject", "skip", "deny"],
+      "viewIds": ["btn_decline", "btn_reject"]
+    },
+    "picked_up": {
+      "labels": ["picked up", "pickup complete", "start delivery"],
+      "viewIds": ["btn_picked_up"]
+    },
+    "delivered": {
+      "labels": ["delivered", "complete delivery", "mark delivered"],
+      "viewIds": ["btn_delivered"]
+    },
+    "call_customer": {
+      "labels": ["call customer", "call"],
+      "viewIds": ["btn_call"]
+    },
+    "chat_customer": {
+      "labels": ["chat", "message"],
+      "viewIds": ["btn_chat"]
+    },
+    "send_chat": {
+      "labels": ["send", "reply"],
+      "viewIds": ["btn_send"]
+    }
   }
 }

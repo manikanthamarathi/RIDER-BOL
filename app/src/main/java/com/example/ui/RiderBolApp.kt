@@ -788,6 +788,10 @@ private fun AnimatedTabHost(
                 onStopSpeaking = { viewModel.stopSpeaking() },
                 onToggleForegroundService = { viewModel.setVoiceForegroundEnabled(it) },
                 onUpdateAssistantWake = { name, enabled -> viewModel.updateAssistantWakeSettings(name, enabled) },
+                liveScreenBadge = viewModel.liveScreenContext.collectAsStateWithLifecycle().value?.let {
+                    "${it.appLabel} · ${it.subScreen.humanTitle}"
+                },
+                onUpdateVoiceMatch = { enabled, level -> viewModel.updateVoiceMatchSettings(enabled, level) },
                 onRequestConfirmedOrderAction = { action, status ->
                     viewModel.requestOrderActionConfirmation(action, status)
                 },

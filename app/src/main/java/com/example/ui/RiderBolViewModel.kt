@@ -22,6 +22,7 @@ import com.example.briefing.LeavingHomeTriggerBus
 import com.example.connector.ActionDispatchResult
 import com.example.connector.ConnectorRuntimeBridge
 import com.example.connector.ConnectorStatusHelper
+import com.example.connector.LiveDeliveryScreenContext
 import com.example.connector.LiveNavigationHelper
 import com.example.connector.RiderAppAction
 import com.example.connector.Tier1NotificationActionHelper
@@ -48,6 +49,7 @@ import com.example.data.DailyEarningsSummary
 import com.example.data.InspectorLogEntity
 import com.example.data.OrderRecordEntity
 import com.example.data.OrderStatus
+import com.example.data.OrderWithFullDetails
 import com.example.data.RiderDatabase
 import com.example.data.RiderProfileEntity
 import com.example.data.RiderRepository
@@ -191,8 +193,16 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
     val activeOrder: StateFlow<OrderRecordEntity?> = repository.activeOrderFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
+    val activeOrderWithDetails: StateFlow<OrderWithFullDetails?> = repository.activeOrderWithDetailsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
     val allOrders: StateFlow<List<OrderRecordEntity>> = repository.allOrdersFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val allOrdersWithDetails: StateFlow<List<OrderWithFullDetails>> = repository.allOrdersWithDetailsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val liveScreenContext: StateFlow<LiveDeliveryScreenContext?> = ConnectorRuntimeBridge.liveScreenContext
 
     val todayEarnings: StateFlow<DailyEarningsSummary> = repository.observeTodayEarnings()
         .stateIn(
@@ -493,6 +503,13 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
                     awaitingConfirmation = awaitingOrderConfirm,
                     orderSummary = summary
                 )
+                VoiceForegroundService.updateVoiceMatchCalibration(
+                    voiceMatchEnabled = p.voiceMatchEnabled,
+                    roadNoiseSuppressionLevel = p.roadNoiseSuppressionLevel,
+                    floorRms = p.calibratedVoiceFloorRms,
+                    zcrMin = p.calibratedVoiceZcrMin,
+                    zcrMax = p.calibratedVoiceZcrMax
+                )
                 FloatingCopilotOverlayService.updateStatus(
                     context = appContext,
                     assistantName = p.assistantName.ifBlank { WakeWordMatcher.DEFAULT_WAKE_NAME },
@@ -512,12 +529,21 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
                             actionSummary = "Listening",
                             mode = VoiceControlMode.GENERAL
                         )
-                        postBanner("${event.assistantName} is awake — speak your command now.")
+                        postBanner("${event.assistantName} is listening — go ahead.")
                         FloatingCopilotOverlayService.updateStatus(
                             context = appContext,
                             statusLine = "Listening in ${lang.nativeName}…"
                         )
-                        voiceEngine.speak("Yes, listening.", lang) {
+                        val humanGreeting = when (lang) {
+                            RiderLanguage.HINDI -> "हां बोलिए, सुन रहा हूं।"
+                            RiderLanguage.KANNADA -> "ಹೌದು ಹೇಳಿ, ಕೇಳುತ್ತಿದ್ದೇನೆ."
+                            RiderLanguage.TAMIL -> "சொல்லுங்க, கேட்கிறேன்."
+                            RiderLanguage.TELUGU -> "చెప్పండి, వింటున్నాను."
+                            RiderLanguage.MALAYALAM -> "പറയൂ, ഞാൻ കേൾക്കുന്നു."
+                            RiderLanguage.MARATHI -> "हो बोला, ऐकतोय."
+                            else -> "Hey, I'm here — go ahead."
+                        }
+                        voiceEngine.speak(humanGreeting, lang) {
                             VoiceForegroundService.armImmediateFollowUp(appContext)
                         }
                     }
@@ -553,9 +579,29 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
             FloatingCopilotOverlayService.commands.collect { cmd ->
                 when (cmd) {
                     FloatingOverlayCommand.OPEN_MIC -> toggleVoiceListening(VoiceControlMode.GENERAL)
+                    FloatingOverlayCommand.ACCEPT_ORDER -> {
+                        _pendingConfirmation.value = null
+                        executeOrderActionConfirmed(RiderAppAction.ACCEPT, OrderStatus.ACCEPTED)
+                    }
+                    FloatingOverlayCommand.DECLINE_ORDER -> {
+                        _pendingConfirmation.value = null
+                        executeOrderActionConfirmed(RiderAppAction.DECLINE, OrderStatus.DECLINED)
+                    }
                     FloatingOverlayCommand.TODAY_ANALYSIS -> analyzeTodayForRider()
                     FloatingOverlayCommand.TRANSLATE_CUSTOMER -> listenToCustomerAndTranslateToRider()
                     FloatingOverlayCommand.OPEN_APP -> Unit
+                }
+            }
+        }
+        // Part 8: Report deferred Accessibility action results after switching back to Blinkit/delivery app.
+        viewModelScope.launch {
+            ConnectorRuntimeBridge.deferredActionResults.collect { result ->
+                postBanner(result.message, isAlert = result.buttonNotFound)
+                val lang = RiderLanguage.fromCode(profile.value.languageCode)
+                if (!result.buttonNotFound) {
+                    voiceEngine.speak(result.message, lang)
+                } else {
+                    voiceEngine.speak("Please tap the button on screen when safe.", lang)
                 }
             }
         }
@@ -581,7 +627,12 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
      */
     fun ensureAutoHandsFreeMicStarted() {
         val p = profile.value
-        if (!p.wakeWordEnabled || VoiceForegroundService.isRunning.value) return
+        if (!p.wakeWordEnabled) return
+        val mode = VoiceForegroundService.continuousMode.value
+        val needsStart = !VoiceForegroundService.isRunning.value ||
+            mode == ContinuousVoiceMode.STOPPED ||
+            mode == ContinuousVoiceMode.UNAVAILABLE
+        if (!needsStart) return
         val hasMic = ContextCompat.checkSelfPermission(
             appContext,
             Manifest.permission.RECORD_AUDIO
@@ -753,22 +804,83 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun handleIncomingParsedOrder(order: OrderRecordEntity) {
-        val lang = RiderLanguage.fromCode(profile.value.languageCode)
+        val currentProfile = profile.value
+        val lang = RiderLanguage.fromCode(currentProfile.languageCode)
         vibrateShort()
-        val shortBrief = "New ${order.platformName} order from ${order.restaurantName}. " +
+
+        val pickupText = buildString {
+            append(order.restaurantName.trim())
+            val addr = order.pickupArea.trim()
+            if (addr.isNotBlank() &&
+                !addr.equals(order.restaurantName.trim(), ignoreCase = true) &&
+                !addr.startsWith("Pickup on ", ignoreCase = true)
+            ) {
+                append(", ").append(addr)
+            }
+        }
+        val dropText = order.dropArea.trim().takeIf {
+            it.isNotBlank() && !it.equals("Nearby drop area", ignoreCase = true)
+        }
+        val locationPart = if (dropText != null) {
+            "Pickup from $pickupText. Drop at $dropText."
+        } else {
+            "Pickup from $pickupText."
+        }
+        val shortBrief = "New ${order.platformName} order. $locationPart " +
             "${String.format("%.1f", order.distanceKm)} km, about ${order.estimatedMinutes} minutes. " +
             "Pay ₹${order.grossPayInr.roundToInt()}, fuel ₹${order.fuelCostInr.roundToInt()}, " +
-            "net pay ₹${order.netPayInr.roundToInt()} after fuel. Accept? Say yes or no."
+            "net ₹${order.netPayInr.roundToInt()} after fuel. Say Accept or Skip."
+
         _pendingConfirmation.value = PendingVoiceConfirmation.OrderActionConfirm(
             appAction = RiderAppAction.ACCEPT,
             targetStatus = OrderStatus.ACCEPTED,
             spokenPrompt = shortBrief,
             buttonLabel = "Confirm Accept"
         )
-        postBanner("New order parsed from ${order.platformName} — net ₹${order.netPayInr.roundToInt()} after fuel.")
-        viewModelScope.launch { firestoreRepo.syncOrderRecord(order) }
+        postBanner(
+            "${order.platformName}: $pickupText" +
+                (if (dropText != null) " → $dropText" else "") +
+                " • ₹${order.netPayInr.roundToInt()} net (${String.format("%.1f", order.distanceKm)} km)"
+        )
         speakAiResponseAndAutoListen(shortBrief, lang, expectFollowUp = true)
-        refreshRouteMap()
+
+        // Sync to cloud and geocode Store pickup + Customer drop addresses so the map shows real pins & route
+        viewModelScope.launch {
+            firestoreRepo.syncOrderRecord(order)
+
+            var updated = order
+            val anchor = LeavingHomeBriefingEngine.resolveHomePoint(currentProfile)
+            if (updated.pickupLat == 0.0 && updated.pickupLon == 0.0) {
+                val pickupQuery = updated.pickupArea.takeIf {
+                    it.isNotBlank() && !it.startsWith("Pickup on ", ignoreCase = true)
+                } ?: updated.restaurantName
+                val pickupGeo = telemetryProvider.geocodeAddress(
+                    rawQuery = pickupQuery,
+                    cityHint = currentProfile.cityName,
+                    anchorLat = anchor.lat,
+                    anchorLon = anchor.lon
+                )
+                if (pickupGeo != null) {
+                    updated = updated.copy(pickupLat = pickupGeo.lat, pickupLon = pickupGeo.lon)
+                }
+            }
+            if (updated.dropLat == 0.0 && updated.dropLon == 0.0 && dropText != null) {
+                val dropGeo = telemetryProvider.geocodeAddress(
+                    rawQuery = dropText,
+                    cityHint = currentProfile.cityName,
+                    anchorLat = if (updated.pickupLat != 0.0) updated.pickupLat else anchor.lat,
+                    anchorLon = if (updated.pickupLon != 0.0) updated.pickupLon else anchor.lon
+                )
+                if (dropGeo != null) {
+                    updated = updated.copy(dropLat = dropGeo.lat, dropLon = dropGeo.lon)
+                }
+            }
+            if (updated != order) {
+                repository.updateOrder(updated)
+                firestoreRepo.syncOrderRecord(updated)
+            }
+            refreshRouteMap()
+        }
     }
 
     fun autoDetectCityAndFuelPrice() {
@@ -826,6 +938,26 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
             postBanner(
                 if (wakeWordEnabled) "Wake name set to \"$cleanName\" — call it hands-free anytime."
                 else "Auto wake-word paused — tap mic to speak."
+            )
+        }
+    }
+
+    fun updateVoiceMatchSettings(voiceMatchEnabled: Boolean, roadNoiseLevel: Int) {
+        val clampedLevel = roadNoiseLevel.coerceIn(1, 3)
+        viewModelScope.launch {
+            val updated = profile.value.copy(
+                voiceMatchEnabled = voiceMatchEnabled,
+                roadNoiseSuppressionLevel = clampedLevel
+            )
+            repository.saveProfile(updated)
+            val label = when (clampedLevel) {
+                1 -> "Balanced"
+                3 -> "Highway Wind"
+                else -> "Street Traffic"
+            }
+            postBanner(
+                if (voiceMatchEnabled) "Road-Noise Voice Match ON ($label)"
+                else "Voice Match filter set to Open Mic ($label)"
             )
         }
     }
@@ -1315,7 +1447,11 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
             RiderIntent.MilestoneNearCustomer -> "Near Customer + Call"
             RiderIntent.CustomerWantsToSpeak -> "Transferring Customer Call"
             RiderIntent.CloseShiftSummary -> "Closing Shift & Cloud Report"
-            is RiderIntent.AskAiQuestion -> "AI Support Inquiry"
+            RiderIntent.DescribeCurrentScreen -> "Scanning Live Screen"
+            RiderIntent.FindNearbyStores -> "Finding Nearby Stores"
+            RiderIntent.GoOnline -> "Going Online"
+            RiderIntent.GoOffline -> "Going Offline"
+            is RiderIntent.AskAiQuestion -> "AI Copilot Reply"
         }
         _lastVoiceCommand.value = VoiceCommandFeedback(rawText, actionSummary, VoiceControlMode.GENERAL)
 
@@ -1354,18 +1490,29 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
             RiderIntent.UndoAction -> undoAutoAccept()
             RiderIntent.AcceptOrder -> {
                 val pending = _pendingConfirmation.value
-                if (pending is PendingVoiceConfirmation.OrderActionConfirm &&
-                    pending.targetStatus == OrderStatus.ACCEPTED
+                val currentOrder = activeOrder.value
+                val isIncomingOrder = currentOrder != null && OrderStatus.fromName(currentOrder.status) == OrderStatus.INCOMING
+                val deliveryAppOpen = !ConnectorRuntimeBridge.activeDeliveryAppPackage.value.isNullOrBlank()
+                if ((pending is PendingVoiceConfirmation.OrderActionConfirm && pending.targetStatus == OrderStatus.ACCEPTED) ||
+                    isIncomingOrder ||
+                    deliveryAppOpen
                 ) {
-                    confirmPendingVoiceAction()
+                    // Rider explicitly said "Accept" on a live incoming offer — accept immediately in both apps!
+                    _pendingConfirmation.value = null
+                    executeOrderActionConfirmed(RiderAppAction.ACCEPT, OrderStatus.ACCEPTED)
                 } else {
                     requestOrderActionConfirmation(RiderAppAction.ACCEPT, OrderStatus.ACCEPTED)
                 }
             }
             RiderIntent.DeclineOrder -> {
                 val pending = _pendingConfirmation.value
-                if (pending is PendingVoiceConfirmation.OrderActionConfirm &&
-                    (pending.targetStatus == OrderStatus.ACCEPTED || pending.targetStatus == OrderStatus.DECLINED)
+                val currentOrder = activeOrder.value
+                val isIncomingOrder = currentOrder != null && OrderStatus.fromName(currentOrder.status) == OrderStatus.INCOMING
+                val deliveryAppOpen = !ConnectorRuntimeBridge.activeDeliveryAppPackage.value.isNullOrBlank()
+                if ((pending is PendingVoiceConfirmation.OrderActionConfirm &&
+                        (pending.targetStatus == OrderStatus.ACCEPTED || pending.targetStatus == OrderStatus.DECLINED)) ||
+                    isIncomingOrder ||
+                    deliveryAppOpen
                 ) {
                     _pendingConfirmation.value = null
                     executeOrderActionConfirmed(RiderAppAction.DECLINE, OrderStatus.DECLINED)
@@ -1403,13 +1550,233 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
             RiderIntent.MilestoneNearCustomer -> triggerDeliveryMilestone(DeliveryMilestoneStage.NEAR_CUSTOMER)
             RiderIntent.CustomerWantsToSpeak -> handleCustomerCallTransfer()
             RiderIntent.CloseShiftSummary -> closeShiftAndSaveToCloud()
+            RiderIntent.DescribeCurrentScreen -> describeCurrentDeliveryScreen(rawText)
+            RiderIntent.FindNearbyStores -> findNearbyStoresOnScreenOrArea(rawText)
+            RiderIntent.GoOnline -> executeOnlineStatusAction(goOnline = true)
+            RiderIntent.GoOffline -> executeOnlineStatusAction(goOnline = false)
             is RiderIntent.AskAiQuestion -> handleVoiceGeminiFlashFallback(intent.question)
         }
     }
 
     /**
-     * Ultra-fast multilingual voice fallback powered by Firebase AI Logic (`gemini-3.5-flash-lite`)
-     * when the offline intent router encounters natural conversational speech.
+     * Scans the rider's currently open delivery screen (Blinkit, Zomato, Swiggy, Zepto, etc.)
+     * on demand via Accessibility and explains in natural human speech what screen is open,
+     * whether they are Online or Offline, and what actions are available.
+     */
+    fun describeCurrentDeliveryScreen(spokenPrompt: String = "Which screen is this?") {
+        val p = profile.value
+        val lang = RiderLanguage.fromCode(p.languageCode)
+        appendCopilotTurn(isUser = true, text = spokenPrompt)
+        _aiState.value = AiResponseState.Loading
+
+        viewModelScope.launch {
+            val liveScreen = ConnectorRuntimeBridge.scanCurrentDeliveryScreenNow()
+            if (liveScreen == null) {
+                val accessEnabled = ConnectorStatusHelper.isAccessibilityServiceEnabled(appContext)
+                val msg = if (!accessEnabled) {
+                    "Right now you're inside Rider Bol, and screen scanning permission isn't turned on yet. Enable Rider Bol Accessibility in the Connect tab so I can read your Blinkit screen live."
+                } else {
+                    val activeApp = ConnectorRuntimeBridge.activeDeliveryAppLabel.value
+                    if (!activeApp.isNullOrBlank()) {
+                        "I see $activeApp was open recently, but Rider Bol is on screen right now. Switch to $activeApp or say Open Blinkit and I'll read it live."
+                    } else {
+                        "You're currently on the Rider Bol home screen. Say Open Blinkit or switch to your delivery app and ask me again — I'll read the live screen for you."
+                    }
+                }
+                _aiState.value = AiResponseState.Success(msg, isOfflineFallback = true)
+                appendCopilotTurn(isUser = false, text = msg)
+                postBanner(msg)
+                speakAiResponseAndAutoListen(msg, lang, expectFollowUp = true)
+                return@launch
+            }
+
+            val reply = geminiFallbackClient.replyToUnknownUtterance(
+                utterance = spokenPrompt,
+                language = lang,
+                profile = p,
+                activeOrder = activeOrder.value,
+                liveScreen = liveScreen,
+                orderDetails = activeOrderWithDetails.value,
+                recentTurns = _copilotHistory.value.takeLast(6),
+                useGoogleSearchGrounding = false
+            )
+            _aiState.value = if (reply.isOfflineFallback) {
+                AiResponseState.Success(reply.spokenText, isOfflineFallback = true)
+            } else {
+                AiResponseState.Success(reply.spokenText)
+            }
+            appendCopilotTurn(isUser = false, text = reply.spokenText)
+            postBanner("${liveScreen.appLabel}: ${liveScreen.subScreen.humanTitle}")
+            speakAiResponseAndAutoListen(reply.spokenText, lang, expectFollowUp = true)
+        }
+    }
+
+    /**
+     * Tells the rider which Blinkit / delivery dark stores or high-demand hubs are closest —
+     * first reading live store cards visible on the Blinkit/delivery screen, and falling back
+     * to Gemini 3.8 Flash + Google Search grounding for the rider's city and locality.
+     */
+    fun findNearbyStoresOnScreenOrArea(spokenPrompt: String = "Which store is near?") {
+        val p = profile.value
+        val lang = RiderLanguage.fromCode(p.languageCode)
+        appendCopilotTurn(isUser = true, text = spokenPrompt)
+        _aiState.value = AiResponseState.Loading
+
+        viewModelScope.launch {
+            val liveScreen = ConnectorRuntimeBridge.scanCurrentDeliveryScreenNow()
+            val visibleStores = liveScreen?.nearbyStores.orEmpty()
+            val appName = liveScreen?.appLabel
+                ?: ConnectorRuntimeBridge.activeDeliveryAppLabel.value
+                ?: "Blinkit"
+
+            if (visibleStores.isNotEmpty()) {
+                val topStores = visibleStores.take(3).joinToString(", ") { it.toSpokenPhrase() }
+                val enrichedQuestion = "$spokenPrompt (I see these nearby stores on $appName right now: $topStores)"
+                val reply = geminiFallbackClient.replyToUnknownUtterance(
+                    utterance = enrichedQuestion,
+                    language = lang,
+                    profile = p,
+                    activeOrder = activeOrder.value,
+                    liveScreen = liveScreen,
+                    orderDetails = activeOrderWithDetails.value,
+                    recentTurns = _copilotHistory.value.takeLast(6),
+                    useGoogleSearchGrounding = false
+                )
+                _aiState.value = AiResponseState.Success(reply.spokenText, isOfflineFallback = reply.isOfflineFallback)
+                appendCopilotTurn(isUser = false, text = reply.spokenText)
+                postBanner("Nearby on $appName: ${visibleStores.first().toSpokenPhrase()}")
+                speakAiResponseAndAutoListen(reply.spokenText, lang, expectFollowUp = true)
+                return@launch
+            }
+
+            // No store cards currently visible on screen -> ask Gemini with Google Search grounding
+            // using the rider's city and home locality to find nearby Blinkit dark stores & hubs.
+            val areaHint = p.homeLabel.takeIf { it.isNotBlank() }?.let { "$it, ${p.cityName}" } ?: p.cityName
+            val groundedQuery = "Which $appName dark stores or high-demand delivery hubs are nearest to $areaHint right now? Give 2 or 3 practical store areas in natural spoken words."
+            val reply = geminiFallbackClient.replyToUnknownUtterance(
+                utterance = groundedQuery,
+                language = lang,
+                profile = p,
+                activeOrder = activeOrder.value,
+                liveScreen = liveScreen,
+                orderDetails = activeOrderWithDetails.value,
+                recentTurns = _copilotHistory.value.takeLast(6),
+                useGoogleSearchGrounding = true
+            )
+            _aiState.value = AiResponseState.Success(reply.spokenText, isOfflineFallback = reply.isOfflineFallback)
+            appendCopilotTurn(isUser = false, text = reply.spokenText)
+            postBanner(reply.spokenText)
+            speakAiResponseAndAutoListen(reply.spokenText, lang, expectFollowUp = true)
+        }
+    }
+
+    /**
+     * Hands-free Go Online / Go Offline control for Blinkit, Zomato, Swiggy, Zepto, etc.
+     * Supports both tap buttons ("Go Online") and swipe/slide toggles ("Slide to Go Online"),
+     * and if Rider Bol is in the foreground, automatically opens Blinkit/delivery app and
+     * dispatches the queued Go Online / Go Offline action via Accessibility.
+     */
+    fun executeOnlineStatusAction(goOnline: Boolean) {
+        val p = profile.value
+        val lang = RiderLanguage.fromCode(p.languageCode)
+        val action = if (goOnline) RiderAppAction.GO_ONLINE else RiderAppAction.GO_OFFLINE
+        val ruleKey = if (goOnline) "go_online" else "go_offline"
+
+        val liveScreen = ConnectorRuntimeBridge.scanCurrentDeliveryScreenNow()
+        val selectedPackages = p.selectedPackagesCsv
+            .split(",")
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+        val blinkitPreferred = selectedPackages.firstOrNull {
+            it.contains("blinkit", ignoreCase = true) || it.contains("grofers", ignoreCase = true)
+        }
+        val targetPackage = liveScreen?.packageName?.takeIf { it.isNotBlank() }
+            ?: ConnectorRuntimeBridge.activeDeliveryAppPackage.value?.takeIf { it.isNotBlank() }
+            ?: blinkitPreferred
+            ?: selectedPackages.firstOrNull()
+
+        if (targetPackage.isNullOrBlank()) {
+            val msg = "Pick your delivery app like Blinkit in the Connect tab first, and I'll put you ${if (goOnline) "online" else "offline"} hands-free."
+            postBanner(msg, isAlert = true)
+            speakAiResponseAndAutoListen(msg, lang, expectFollowUp = true)
+            return
+        }
+
+        val appTitle = liveScreen?.appLabel
+            ?: ConnectorRuntimeBridge.activeDeliveryAppLabel.value
+            ?: RiderAppsCatalog.labelForPackage(targetPackage)
+
+        // If already in the requested duty state on the live screen, let the rider know warmly!
+        if (liveScreen != null && liveScreen.packageName == targetPackage) {
+            if (goOnline && liveScreen.isOnlineStatus == true) {
+                val msg = "You're already online on $appTitle and ready for orders."
+                postBanner(msg)
+                speakAiResponseAndAutoListen(msg, lang, expectFollowUp = true)
+                return
+            }
+            if (!goOnline && liveScreen.isOnlineStatus == false) {
+                val msg = "You're already offline on $appTitle."
+                postBanner(msg)
+                speakAiResponseAndAutoListen(msg, lang, expectFollowUp = true)
+                return
+            }
+        }
+
+        vibrateShort()
+        val adapter = adapterRegistry.resolveForPackage(targetPackage, false)
+        var dispatchResult = if (goOnline) adapter.goOnline() else adapter.goOffline()
+
+        val notInForeground = dispatchResult.buttonNotFound &&
+            dispatchResult.message.contains("not a connected delivery app", ignoreCase = true)
+
+        if (notInForeground || dispatchResult.buttonNotFound) {
+            val rule = adapter.rules.actions[ruleKey]
+            val mergedLabels = buildList {
+                if (goOnline) liveScreen?.goOnlineButtonLabel?.let { add(it) }
+                else liveScreen?.goOfflineButtonLabel?.let { add(it) }
+                addAll(rule?.labels.orEmpty())
+                addAll(action.buttonKeywords)
+            }.distinct()
+
+            val launchIntent = appContext.packageManager.getLaunchIntentForPackage(targetPackage)
+            if (notInForeground && launchIntent != null) {
+                ConnectorRuntimeBridge.queuePendingDeliveryAppAction(
+                    targetPackageName = targetPackage,
+                    action = action,
+                    candidateLabels = mergedLabels,
+                    candidateViewIds = rule?.viewIds.orEmpty()
+                )
+                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                runCatching { appContext.startActivity(launchIntent) }
+                dispatchResult = ActionDispatchResult(
+                    dispatchedViaAccessibility = true,
+                    buttonNotFound = false,
+                    deferredToDeliveryApp = true,
+                    message = "Opening $appTitle and switching you ${if (goOnline) "online" else "offline"} now."
+                )
+            }
+        }
+
+        val spokenMsg = when {
+            !dispatchResult.buttonNotFound && dispatchResult.deferredToDeliveryApp ->
+                "Opening $appTitle and putting you ${if (goOnline) "online" else "offline"} now."
+            !dispatchResult.buttonNotFound ->
+                if (goOnline) "Done, I've switched you online on $appTitle. You're ready for orders."
+                else "Done, I've switched you offline on $appTitle. Have a safe break."
+            !ConnectorStatusHelper.isAccessibilityServiceEnabled(appContext) ->
+                "Turn on Rider Bol Accessibility in the Connect tab so I can tap Go ${if (goOnline) "Online" else "Offline"} on $appTitle for you."
+            else ->
+                "I couldn't spot the Go ${if (goOnline) "Online" else "Offline"} slider on this $appTitle page. Go to the $appTitle home screen and say Go ${if (goOnline) "Online" else "Offline"} again."
+        }
+        postBanner(spokenMsg, isAlert = dispatchResult.buttonNotFound)
+        speakAiResponseAndAutoListen(spokenMsg, lang, expectFollowUp = true)
+    }
+
+    /**
+     * Human-like conversational voice copilot powered by Firebase AI Logic
+     * (`gemini-3.8-flash` primary with `gemini-3.5-flash-lite` fast fallback).
+     * Automatically injects live Blinkit/delivery screen state, full offline Room order details,
+     * and recent conversation turns so riders can chat naturally hands-free.
      */
     private fun handleVoiceGeminiFlashFallback(spokenQuestion: String) {
         val clean = spokenQuestion.trim()
@@ -1422,11 +1789,16 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
             _wisprOverlayState.update { it.copy(assistantPrompt = "Thinking…") }
         }
         viewModelScope.launch {
+            val liveScreen = ConnectorRuntimeBridge.scanCurrentDeliveryScreenNow()
             val reply = geminiFallbackClient.replyToUnknownUtterance(
                 utterance = clean,
                 language = lang,
                 profile = p,
-                activeOrder = activeOrder.value
+                activeOrder = activeOrder.value,
+                liveScreen = liveScreen,
+                orderDetails = activeOrderWithDetails.value,
+                recentTurns = _copilotHistory.value.takeLast(6),
+                useGoogleSearchGrounding = false
             )
             _aiState.value = if (reply.isOfflineFallback) {
                 AiResponseState.Error(
@@ -1512,22 +1884,28 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
         explicitOrder: OrderRecordEntity? = null
     ) {
         val order = explicitOrder ?: activeOrder.value
+        val activeForegroundPkg = ConnectorRuntimeBridge.activeDeliveryAppPackage.value
+        val activeForegroundLabel = ConnectorRuntimeBridge.activeDeliveryAppLabel.value
+        val targetPackage = order?.packageName?.takeIf { it.isNotBlank() && !order.isSimulatedSample }
+            ?: activeForegroundPkg
+
         vibrateShort()
-        val adapter: DeliveryAppAdapter = if (order != null) {
-            adapterRegistry.resolveForPackage(order.packageName, order.isSimulatedSample)
-        } else {
-            adapterRegistry.generic
+        val adapter: DeliveryAppAdapter = when {
+            order != null -> adapterRegistry.resolveForPackage(order.packageName, order.isSimulatedSample)
+            !targetPackage.isNullOrBlank() -> adapterRegistry.resolveForPackage(targetPackage, false)
+            else -> adapterRegistry.generic
         }
 
-        val tier1Result = if (order != null && !order.isSimulatedSample &&
+        val tier1Result = if (!targetPackage.isNullOrBlank() &&
+            (order == null || !order.isSimulatedSample) &&
             (appAction == RiderAppAction.ACCEPT || appAction == RiderAppAction.DECLINE)
         ) {
-            Tier1NotificationActionHelper.triggerAction(order.packageName, appAction)
+            Tier1NotificationActionHelper.triggerAction(targetPackage, appAction)
         } else {
             null
         }
 
-        val dispatchResult: ActionDispatchResult = if (tier1Result?.triggered == true) {
+        var dispatchResult: ActionDispatchResult = if (tier1Result?.triggered == true) {
             ActionDispatchResult(
                 dispatchedViaAccessibility = false,
                 buttonNotFound = false,
@@ -1541,9 +1919,49 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
                 RiderAppAction.DELIVERED -> adapter.markDelivered()
                 RiderAppAction.CALL_CUSTOMER -> adapter.openCall()
                 RiderAppAction.CHAT_CUSTOMER -> adapter.openChat()
+                RiderAppAction.GO_ONLINE -> adapter.goOnline()
+                RiderAppAction.GO_OFFLINE -> adapter.goOffline()
             }
         }
 
+        // Dual-app handoff: if Rider Bol itself is currently in the foreground when the rider taps/says
+        // Accept or Decline, update Rider Bol immediately AND bring the delivery app (e.g. Blinkit)
+        // to the foreground with a queued Accessibility Accept/Slide-to-Accept action!
+        val deliveryAppNotInForeground = dispatchResult.buttonNotFound &&
+            dispatchResult.message.contains("not a connected delivery app", ignoreCase = true)
+        if (deliveryAppNotInForeground &&
+            (appAction == RiderAppAction.ACCEPT || appAction == RiderAppAction.DECLINE) &&
+            !targetPackage.isNullOrBlank() &&
+            (order == null || !order.isSimulatedSample)
+        ) {
+            val ruleKey = if (appAction == RiderAppAction.ACCEPT) "accept" else "decline"
+            val rule = adapter.rules.actions[ruleKey]
+            val mergedLabels = buildList {
+                ConnectorRuntimeBridge.latestDetectedActionHint(appAction)?.let { add(it) }
+                addAll(rule?.labels.orEmpty())
+                addAll(appAction.buttonKeywords)
+            }.distinct()
+            val launchIntent = appContext.packageManager.getLaunchIntentForPackage(targetPackage)
+            if (launchIntent != null) {
+                ConnectorRuntimeBridge.queuePendingDeliveryAppAction(
+                    targetPackageName = targetPackage,
+                    action = appAction,
+                    candidateLabels = mergedLabels,
+                    candidateViewIds = rule?.viewIds.orEmpty()
+                )
+                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                runCatching { appContext.startActivity(launchIntent) }
+                val appTitle = order?.platformName ?: activeForegroundLabel ?: adapter.displayName
+                dispatchResult = ActionDispatchResult(
+                    dispatchedViaAccessibility = true,
+                    buttonNotFound = false,
+                    deferredToDeliveryApp = true,
+                    message = "Updated in Rider Bol — opening $appTitle to ${appAction.displayLabel}…"
+                )
+            }
+        }
+
+        // Always persist status in Rider Bol's Room DB & Firestore as well
         if (order != null) {
             viewModelScope.launch {
                 repository.updateOrderStatus(order.id, newStatus)
@@ -1554,14 +1972,49 @@ class RiderBolViewModel(application: Application) : AndroidViewModel(application
                     repository.saveProfile(updatedProfile)
                     firestoreRepo.syncRiderProfile(updatedProfile)
                 }
+                if (newStatus == OrderStatus.ACCEPTED) {
+                    refreshRouteMap()
+                }
+            }
+        } else if (!dispatchResult.buttonNotFound && newStatus == OrderStatus.ACCEPTED && !targetPackage.isNullOrBlank()) {
+            // Rider accepted an order directly while Blinkit/delivery app was on screen before full parse finished
+            val platformTitle = activeForegroundLabel
+                ?: RiderAppsCatalog.labelForPackage(targetPackage)
+            val acceptedRecord = OrderRecordEntity(
+                platformName = platformTitle,
+                packageName = targetPackage,
+                restaurantName = "$platformTitle Order",
+                pickupArea = "Pickup in $platformTitle",
+                dropArea = "Drop in $platformTitle",
+                distanceKm = 2.0,
+                estimatedMinutes = 15,
+                trafficLevel = "Moderate",
+                restaurantsOnRoute = "",
+                grossPayInr = 0.0,
+                fuelCostInr = 0.0,
+                netPayInr = 0.0,
+                competingRidersCount = 0,
+                status = OrderStatus.ACCEPTED.name,
+                isSimulatedSample = false
+            )
+            viewModelScope.launch {
+                val insertedId = repository.insertOrder(acceptedRecord)
+                firestoreRepo.syncOrderRecord(acceptedRecord.copy(id = insertedId), statusOverride = OrderStatus.ACCEPTED)
+                refreshRouteMap()
             }
         }
+
         val lang = RiderLanguage.fromCode(profile.value.languageCode)
-        val spokenConfirmation = if (dispatchResult.buttonNotFound) {
-            dispatchResult.message
-        } else {
-            when (newStatus) {
-                OrderStatus.ACCEPTED -> "Order accepted."
+        val platformName = order?.platformName ?: activeForegroundLabel ?: adapter.displayName
+        val spokenConfirmation = when {
+            dispatchResult.deferredToDeliveryApp -> when (newStatus) {
+                OrderStatus.ACCEPTED -> "Accepted in Rider Bol. Opening $platformName to accept now."
+                OrderStatus.DECLINED -> "Declined in Rider Bol. Opening $platformName to skip."
+                else -> dispatchResult.message
+            }
+            dispatchResult.buttonNotFound -> dispatchResult.message
+            else -> when (newStatus) {
+                OrderStatus.ACCEPTED -> "Order accepted in $platformName and Rider Bol."
                 OrderStatus.DECLINED -> "Order declined."
                 OrderStatus.PICKED_UP -> "Marked as picked up. Ride safe."
                 OrderStatus.DELIVERED -> "Order delivered and saved to your shift report."

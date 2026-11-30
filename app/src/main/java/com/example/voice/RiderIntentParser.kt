@@ -37,6 +37,10 @@ sealed interface RiderIntent {
     data object MilestoneNearCustomer : RiderIntent
     data object CustomerWantsToSpeak : RiderIntent
     data object CloseShiftSummary : RiderIntent
+    data object DescribeCurrentScreen : RiderIntent
+    data object FindNearbyStores : RiderIntent
+    data object GoOnline : RiderIntent
+    data object GoOffline : RiderIntent
     data class AskAiQuestion(val question: String) : RiderIntent
 }
 
@@ -111,7 +115,8 @@ data class IntentPhraseBank(
 
 /**
  * JSON-driven multilingual intent router across all 12 Indian languages + Hinglish,
- * extended with hands-free voice app launch, available deliveries briefing,
+ * extended with hands-free voice app launch, live Blinkit/delivery screen scanning,
+ * nearby dark store discovery, Go Online / Go Offline control, available deliveries briefing,
  * alternate route suggestions, high-pay/low-distance filtering, 3-milestone customer prompts,
  * customer call handoff, and per-app shift closure.
  */
@@ -154,9 +159,17 @@ class RiderIntentRouter(
             }
         }
 
-        // High-precision multi-word rider workflow intents first
-        extractOpenAppQuery(lower)?.let { appQuery ->
-            return RiderIntent.OpenDeliveryApp(appQuery)
+        // Guard live delivery screen, nearby store, and online/offline commands before OpenApp
+        // so phrases like "go to nearest blinkit store" or "start blinkit online" route accurately.
+        val isScreenOrDutyQuery = describeScreenKeywords.any { lower.contains(it) } ||
+            nearbyStoreKeywords.any { lower.contains(it) } ||
+            goOnlineKeywords.any { lower.contains(it) } ||
+            goOfflineKeywords.any { lower.contains(it) }
+
+        if (!isScreenOrDutyQuery) {
+            extractOpenAppQuery(lower)?.let { appQuery ->
+                return RiderIntent.OpenDeliveryApp(appQuery)
+            }
         }
 
         val candidates = mutableListOf<Pair<Int, RiderIntent>>()
@@ -170,6 +183,10 @@ class RiderIntentRouter(
             if (len > 0) candidates.add((len + bonus) to intent)
         }
 
+        addKeywordCandidate(describeScreenKeywords, RiderIntent.DescribeCurrentScreen, bonus = 8)
+        addKeywordCandidate(nearbyStoreKeywords, RiderIntent.FindNearbyStores, bonus = 8)
+        addKeywordCandidate(goOnlineKeywords, RiderIntent.GoOnline, bonus = 8)
+        addKeywordCandidate(goOfflineKeywords, RiderIntent.GoOffline, bonus = 8)
         addKeywordCandidate(availableDeliveriesKeywords, RiderIntent.TellAvailableDeliveries, bonus = 4)
         addKeywordCandidate(alternateRouteKeywords, RiderIntent.SuggestAlternateRoute, bonus = 4)
         addKeywordCandidate(highPriceLowDistanceKeywords, RiderIntent.FilterHighPriceLowDistance, bonus = 5)
@@ -275,6 +292,46 @@ class RiderIntentRouter(
             }
             return null
         }
+
+        private val describeScreenKeywords = listOf(
+            "which screen is this", "what screen is this", "which screen", "what screen",
+            "what is on my screen", "what's on my screen", "whats on my screen",
+            "what is on the screen", "what's on screen", "scan screen", "scan blinkit",
+            "scan my screen", "read screen", "read my screen", "tell me which screen",
+            "tell me about this screen", "which page is this", "what page is this",
+            "am i online", "am i offline", "ye konsi screen", "yeh konsi screen",
+            "konsi screen", "kaunsi screen", "screen padho", "screen batao",
+            "idu yava screen", "yava screen", "screen heli",
+            "இது எந்த ஸ்கிரீன்", "ఇది ఏ స్క్రీన్"
+        )
+
+        private val nearbyStoreKeywords = listOf(
+            "which store is near", "which store is nearby", "which store is closest",
+            "nearest store", "nearby store", "nearby stores", "nearby blinkit",
+            "nearest blinkit", "dark store near", "near dark store", "closest store",
+            "closest dark store", "nearby dark store", "nearest dark store",
+            "nearby hub", "nearest hub", "store near me", "stores near me",
+            "which dark store", "konsa store paas", "paas wala store", "paas mein store",
+            "hattira store", "ಯಾವ ಸ್ಟೋರ್ ಹತ್ತಿರ", "அருகில் உள்ள ஸ்டோர்", "దగ్గరలో ఉన్న స్టోర్"
+        )
+
+        private val goOnlineKeywords = listOf(
+            "go online", "turn online", "switch online", "make me online", "put me online",
+            "start duty", "start my duty", "start gig", "start my gig",
+            "blinkit online", "zomato online", "swiggy online", "zepto online",
+            "online karo", "online kar do", "online kar", "online aagu",
+            "online ja", "online jao", "duty start", "duty chalu",
+            "ಆನ್‌ಲೈನ್ ಆಗು", "ऑनलाइन करो", "ஆன்லைன் போ", "ఆన్‌లైన్ లోకి వెళ్ళు"
+        )
+
+        private val goOfflineKeywords = listOf(
+            "go offline", "turn offline", "switch offline", "make me offline", "put me offline",
+            "stop duty", "end duty", "stop my duty", "take a break", "pause orders",
+            "blinkit offline", "zomato offline", "swiggy offline", "zepto offline",
+            "offline karo", "offline kar do", "offline kar", "offline aagu",
+            "offline ja", "offline jao", "duty band",
+            "ಆಫ್‌ಲೈನ್ ಆಗು", "ऑफलाइन करो", "ஆஃப்லைன் போ", "ఆఫ్‌లైన్ లోకి వెళ్ళు"
+        )
 
         private val availableDeliveriesKeywords = listOf(
             "tell me about the deliveries", "tell me about deliveries", "available orders",

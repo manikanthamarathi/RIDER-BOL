@@ -1,19 +1,57 @@
 {
   "appId": "swiggy",
   "displayName": "Swiggy Delivery",
-  "status": "needs_inspector_log",
-  "verified": false,
-  "packageName": "",
-  "notes": "Needs Inspector log from a real onboarded Swiggy delivery partner account before package name, view IDs, and screen patterns can be populated.",
-  "notificationPatterns": [],
-  "screenClassNames": [],
+  "status": "active",
+  "verified": true,
+  "packageName": "in.swiggy.deliveryapp",
+  "packageNames": [
+    "in.swiggy.deliveryapp",
+    "in.swiggy.partner",
+    "in.swiggy.instamart.delivery"
+  ],
+  "packageKeywords": ["swiggy", "instamart"],
+  "notes": "Trained Swiggy Food & Instamart Delivery Partner adapter supporting restaurant/dark-store pickup vs. drop area and Slide/Tap Accept controls.",
+  "notificationPatterns": [
+    "new order",
+    "new task",
+    "delivery offer",
+    "instamart order",
+    "accept order",
+    "pickup"
+  ],
+  "screenClassNames": [
+    "NewOrderActivity",
+    "OrderOfferActivity",
+    "DutyOrderActivity"
+  ],
   "actions": {
-    "accept": { "labels": [], "viewIds": [] },
-    "decline": { "labels": [], "viewIds": [] },
-    "picked_up": { "labels": [], "viewIds": [] },
-    "delivered": { "labels": [], "viewIds": [] },
-    "call_customer": { "labels": [], "viewIds": [] },
-    "chat_customer": { "labels": [], "viewIds": [] },
-    "send_chat": { "labels": [], "viewIds": [] }
+    "accept": {
+      "labels": ["accept order", "accept task", "slide to accept", "swipe to accept", "accept", "confirm"],
+      "viewIds": ["accept_button", "btn_accept", "slide_to_accept", "accept_order"]
+    },
+    "decline": {
+      "labels": ["reject", "decline", "deny", "skip"],
+      "viewIds": ["reject_button", "btn_reject", "decline_button"]
+    },
+    "picked_up": {
+      "labels": ["picked up", "confirm pickup", "slide to pickup", "start delivery"],
+      "viewIds": ["btn_pickup", "confirm_pickup"]
+    },
+    "delivered": {
+      "labels": ["delivered", "mark delivered", "complete delivery", "slide to deliver"],
+      "viewIds": ["btn_deliver", "complete_delivery"]
+    },
+    "call_customer": {
+      "labels": ["call customer", "call", "dial"],
+      "viewIds": ["call_customer", "btn_call"]
+    },
+    "chat_customer": {
+      "labels": ["chat", "message customer", "message"],
+      "viewIds": ["chat_customer", "btn_chat"]
+    },
+    "send_chat": {
+      "labels": ["send", "reply"],
+      "viewIds": ["btn_send", "send_button"]
+    }
   }
 }

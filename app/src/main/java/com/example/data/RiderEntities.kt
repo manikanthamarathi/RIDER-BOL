@@ -1,7 +1,11 @@
 package com.example.data
 
+import androidx.room.Embedded
 import androidx.room.Entity
+import androidx.room.ForeignKey
+import androidx.room.Index
 import androidx.room.PrimaryKey
+import androidx.room.Relation
 import com.example.core.FuelType
 import com.example.core.RiderAppsCatalog
 import com.example.core.RiderLanguage
@@ -42,6 +46,11 @@ data class RiderProfileEntity(
     val lastServiceOdometerKm: Double = 10200.0,
     val serviceIntervalKm: Int = 3000,
     val evBatteryHealthPercent: Int = 96,
+    val voiceMatchEnabled: Boolean = true,
+    val roadNoiseSuppressionLevel: Int = 2, // 1 = Balanced, 2 = Street/Traffic, 3 = Highway/Wind
+    val calibratedVoiceFloorRms: Double = 460.0,
+    val calibratedVoiceZcrMin: Double = 0.03,
+    val calibratedVoiceZcrMax: Double = 0.34,
     val updatedAt: Long = System.currentTimeMillis()
 )
 
@@ -96,4 +105,121 @@ data class OrderRecordEntity(
     val dropLon: Double = 0.0,
     val createdAt: Long = System.currentTimeMillis(),
     val completedAt: Long? = null
+)
+
+/**
+ * Normalized offline order details entity storing Blinkit/Zomato/Swiggy/Zepto store address,
+ * item count, COD flag, split pickup/drop km, and accept-gesture metadata for full offline access.
+ */
+@Entity(
+    tableName = "delivery_order_details",
+    foreignKeys = [
+        ForeignKey(
+            entity = OrderRecordEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["orderId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index(value = ["orderId"], unique = true)]
+)
+data class DeliveryOrderDetailsEntity(
+    @PrimaryKey(autoGenerate = true) val detailId: Long = 0,
+    val orderId: Long,
+    val externalOrderRef: String = "",
+    val storeName: String = "",
+    val storePickupAddress: String = "",
+    val storeLandmark: String = "",
+    val itemSummary: String = "",
+    val itemCount: Int = 0,
+    val isCashOnDelivery: Boolean = false,
+    val codAmountInr: Double = 0.0,
+    val pickupDistanceKm: Double = 0.0,
+    val dropDistanceKm: Double = 0.0,
+    val isSlideToAccept: Boolean = false,
+    val acceptButtonLabel: String = "",
+    val aiConfidence: Float = 0f,
+    val offlineNotes: String = "",
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+/**
+ * Privacy-safe offline customer info entity storing masked alias, drop locality/landmark,
+ * delivery instructions, and communication preferences (never stores unmasked PII/phones/OTPs).
+ */
+@Entity(
+    tableName = "delivery_customer_info",
+    foreignKeys = [
+        ForeignKey(
+            entity = OrderRecordEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["orderId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index(value = ["orderId"], unique = true)]
+)
+data class DeliveryCustomerInfoEntity(
+    @PrimaryKey(autoGenerate = true) val customerInfoId: Long = 0,
+    val orderId: Long,
+    val maskedCustomerAlias: String = "Customer",
+    val dropLocality: String = "",
+    val dropLandmark: String = "",
+    val dropInstructions: String = "",
+    val preferredLanguage: String = "en",
+    val hasMaskedCallSupport: Boolean = true,
+    val lastCustomerMessage: String = "",
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+/**
+ * Append-only delivery status audit & offline sync timeline for every order transition
+ * (INCOMING -> ACCEPTED -> PICKED_UP -> DELIVERED / DECLINED).
+ */
+@Entity(
+    tableName = "delivery_status_history",
+    foreignKeys = [
+        ForeignKey(
+            entity = OrderRecordEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["orderId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index(value = ["orderId"]), Index(value = ["recordedAt"])]
+)
+data class DeliveryStatusHistoryEntity(
+    @PrimaryKey(autoGenerate = true) val statusEntryId: Long = 0,
+    val orderId: Long,
+    val status: String,
+    val screenType: String = "",
+    val source: String = "LOCAL", // "ACCESSIBILITY", "VOICE", "AI", "MANUAL", "OFFLINE_QUEUE"
+    val note: String = "",
+    val latitude: Double = 0.0,
+    val longitude: Double = 0.0,
+    val syncedToCloud: Boolean = false,
+    val recordedAt: Long = System.currentTimeMillis()
+)
+
+/**
+ * Relational Room projection joining an [OrderRecordEntity] with its offline
+ * [DeliveryOrderDetailsEntity], [DeliveryCustomerInfoEntity], and [DeliveryStatusHistoryEntity] list.
+ */
+data class OrderWithFullDetails(
+    @Embedded val order: OrderRecordEntity,
+    @Relation(
+        parentColumn = "id",
+        entityColumn = "orderId"
+    )
+    val details: DeliveryOrderDetailsEntity? = null,
+    @Relation(
+        parentColumn = "id",
+        entityColumn = "orderId"
+    )
+    val customerInfo: DeliveryCustomerInfoEntity? = null,
+    @Relation(
+        parentColumn = "id",
+        entityColumn = "orderId"
+    )
+    val statusHistory: List<DeliveryStatusHistoryEntity> = emptyList()
 )

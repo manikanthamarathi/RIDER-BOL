@@ -41,6 +41,9 @@ class RiderRepository(private val database: RiderDatabase) {
     private val profileDao = database.profileDao()
     private val logDao = database.inspectorLogDao()
     private val orderDao = database.orderRecordDao()
+    private val orderDetailsDao = database.orderDetailsDao()
+    private val customerInfoDao = database.customerInfoDao()
+    private val statusHistoryDao = database.deliveryStatusHistoryDao()
 
     val profileFlow: Flow<RiderProfileEntity> = profileDao.observeProfile().map { entity ->
         entity ?: RiderProfileEntity()
@@ -50,7 +53,14 @@ class RiderRepository(private val database: RiderDatabase) {
 
     val activeOrderFlow: Flow<OrderRecordEntity?> = orderDao.observeActiveOrder()
 
+    val activeOrderWithDetailsFlow: Flow<OrderWithFullDetails?> = orderDao.observeActiveOrderWithDetails()
+
     val allOrdersFlow: Flow<List<OrderRecordEntity>> = orderDao.observeOrders()
+
+    val allOrdersWithDetailsFlow: Flow<List<OrderWithFullDetails>> = orderDao.observeOrdersWithDetails()
+
+    fun observeOrderStatusHistory(orderId: Long): Flow<List<DeliveryStatusHistoryEntity>> =
+        statusHistoryDao.observeStatusHistory(orderId)
 
     fun observeTodayEarnings(): Flow<DailyEarningsSummary> {
         val startOfDay = Calendar.getInstance().apply {
@@ -94,6 +104,7 @@ class RiderRepository(private val database: RiderDatabase) {
                 tankCapacityUnits = coercedFuel.clampTank(profile.tankCapacityUnits),
                 currentFuelPercent = profile.currentFuelPercent.coerceIn(0, 100),
                 fuelPricePerUnit = profile.fuelPricePerUnit.coerceIn(1.0, 500.0),
+                roadNoiseSuppressionLevel = profile.roadNoiseSuppressionLevel.coerceIn(1, 3),
                 updatedAt = System.currentTimeMillis()
             )
         )
@@ -116,7 +127,106 @@ class RiderRepository(private val database: RiderDatabase) {
     }
 
     suspend fun insertOrder(order: OrderRecordEntity): Long {
-        return orderDao.insertOrder(
+        return saveOrderWithFullDetails(order = order)
+    }
+
+    /**
+     * Atomically stores an order alongside its offline [DeliveryOrderDetailsEntity],
+     * privacy-masked [DeliveryCustomerInfoEntity], and initial [DeliveryStatusHistoryEntity] entry
+     * so riders always have full local access even without mobile signal.
+     */
+    suspend fun saveOrderWithFullDetails(
+        order: OrderRecordEntity,
+        details: DeliveryOrderDetailsEntity? = null,
+        customerInfo: DeliveryCustomerInfoEntity? = null,
+        source: String = "LOCAL",
+        screenType: String = "",
+        statusNote: String = ""
+    ): Long {
+        val sanitizedOrder = order.copy(
+            dropArea = sanitizePersonalInfo(order.dropArea),
+            customerLastMessage = sanitizePersonalInfo(order.customerLastMessage)
+        )
+        val orderId = orderDao.insertOrder(sanitizedOrder)
+
+        val resolvedDetails = (details ?: DeliveryOrderDetailsEntity(
+            orderId = orderId,
+            storeName = sanitizedOrder.restaurantName,
+            storePickupAddress = sanitizedOrder.pickupArea,
+            offlineNotes = sanitizedOrder.restaurantsOnRoute
+        )).copy(
+            orderId = orderId,
+            storeName = sanitizePersonalInfo(details?.storeName ?: sanitizedOrder.restaurantName),
+            storePickupAddress = sanitizePersonalInfo(details?.storePickupAddress ?: sanitizedOrder.pickupArea),
+            storeLandmark = sanitizePersonalInfo(details?.storeLandmark.orEmpty()),
+            itemSummary = sanitizePersonalInfo(details?.itemSummary.orEmpty()),
+            offlineNotes = sanitizePersonalInfo(details?.offlineNotes ?: sanitizedOrder.restaurantsOnRoute),
+            updatedAt = System.currentTimeMillis()
+        )
+        orderDetailsDao.upsertDetails(resolvedDetails)
+
+        val resolvedCustomer = (customerInfo ?: DeliveryCustomerInfoEntity(
+            orderId = orderId,
+            dropLocality = sanitizedOrder.dropArea,
+            lastCustomerMessage = sanitizedOrder.customerLastMessage
+        )).copy(
+            orderId = orderId,
+            maskedCustomerAlias = sanitizePersonalInfo(customerInfo?.maskedCustomerAlias ?: "Customer")
+                .ifBlank { "Customer" },
+            dropLocality = sanitizePersonalInfo(customerInfo?.dropLocality ?: sanitizedOrder.dropArea),
+            dropLandmark = sanitizePersonalInfo(customerInfo?.dropLandmark.orEmpty()),
+            dropInstructions = sanitizePersonalInfo(customerInfo?.dropInstructions.orEmpty()),
+            lastCustomerMessage = sanitizePersonalInfo(customerInfo?.lastCustomerMessage ?: sanitizedOrder.customerLastMessage),
+            updatedAt = System.currentTimeMillis()
+        )
+        customerInfoDao.upsertCustomerInfo(resolvedCustomer)
+
+        statusHistoryDao.insertStatusEntry(
+            DeliveryStatusHistoryEntity(
+                orderId = orderId,
+                status = sanitizedOrder.status,
+                screenType = screenType,
+                source = source,
+                note = statusNote.ifBlank { "${sanitizedOrder.platformName} order saved offline" },
+                latitude = sanitizedOrder.pickupLat,
+                longitude = sanitizedOrder.pickupLon,
+                syncedToCloud = false
+            )
+        )
+        return orderId
+    }
+
+    suspend fun getOrderWithDetails(orderId: Long): OrderWithFullDetails? =
+        orderDao.getOrderWithDetailsById(orderId)
+
+    suspend fun upsertOrderDetails(details: DeliveryOrderDetailsEntity) {
+        orderDetailsDao.upsertDetails(
+            details.copy(
+                storeName = sanitizePersonalInfo(details.storeName),
+                storePickupAddress = sanitizePersonalInfo(details.storePickupAddress),
+                storeLandmark = sanitizePersonalInfo(details.storeLandmark),
+                itemSummary = sanitizePersonalInfo(details.itemSummary),
+                offlineNotes = sanitizePersonalInfo(details.offlineNotes),
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun upsertCustomerInfo(info: DeliveryCustomerInfoEntity) {
+        customerInfoDao.upsertCustomerInfo(
+            info.copy(
+                maskedCustomerAlias = sanitizePersonalInfo(info.maskedCustomerAlias).ifBlank { "Customer" },
+                dropLocality = sanitizePersonalInfo(info.dropLocality),
+                dropLandmark = sanitizePersonalInfo(info.dropLandmark),
+                dropInstructions = sanitizePersonalInfo(info.dropInstructions),
+                lastCustomerMessage = sanitizePersonalInfo(info.lastCustomerMessage),
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun updateOrder(order: OrderRecordEntity) {
+        orderDao.updateOrder(
             order.copy(
                 dropArea = sanitizePersonalInfo(order.dropArea),
                 customerLastMessage = sanitizePersonalInfo(order.customerLastMessage)
@@ -124,18 +234,58 @@ class RiderRepository(private val database: RiderDatabase) {
         )
     }
 
-    suspend fun updateOrderStatus(orderId: Long, status: OrderStatus) {
+    suspend fun updateOrderStatus(
+        orderId: Long,
+        status: OrderStatus,
+        source: String = "LOCAL",
+        note: String = "",
+        latitude: Double = 0.0,
+        longitude: Double = 0.0
+    ) {
         val completedAt = if (status == OrderStatus.DELIVERED || status == OrderStatus.DECLINED) {
             System.currentTimeMillis()
         } else {
             null
         }
         orderDao.updateOrderStatus(orderId, status.name, completedAt)
+        statusHistoryDao.insertStatusEntry(
+            DeliveryStatusHistoryEntity(
+                orderId = orderId,
+                status = status.name,
+                source = source,
+                note = note.ifBlank { "Status changed to ${status.label}" },
+                latitude = latitude,
+                longitude = longitude,
+                syncedToCloud = false
+            )
+        )
     }
 
     suspend fun updateCustomerMessage(orderId: Long, message: String) {
-        orderDao.updateCustomerMessage(orderId, sanitizePersonalInfo(message))
+        val safe = sanitizePersonalInfo(message)
+        orderDao.updateCustomerMessage(orderId, safe)
+        val existingCustomer = customerInfoDao.getCustomerInfoForOrder(orderId)
+        if (existingCustomer != null) {
+            customerInfoDao.updateLastCustomerMessage(orderId, safe, System.currentTimeMillis())
+        } else {
+            val order = orderDao.getOrderById(orderId)
+            if (order != null) {
+                customerInfoDao.upsertCustomerInfo(
+                    DeliveryCustomerInfoEntity(
+                        orderId = orderId,
+                        dropLocality = sanitizePersonalInfo(order.dropArea),
+                        lastCustomerMessage = safe
+                    )
+                )
+            }
+        }
     }
+
+    suspend fun getUnsyncedStatusEntries(): List<DeliveryStatusHistoryEntity> =
+        statusHistoryDao.getUnsyncedStatusEntries()
+
+    suspend fun markStatusEntrySynced(entryId: Long) =
+        statusHistoryDao.markEntrySynced(entryId)
 
     suspend fun buildSanitizedInspectorExport(): String {
         val logs = logDao.getAllLogsOnce()

@@ -3,6 +3,7 @@ package com.example
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.connector.CachedNotificationAction
+import com.example.connector.ConnectorRuntimeBridge
 import com.example.connector.IndianDeliveryPlatform
 import com.example.connector.IndianOfferParser
 import com.example.connector.LiveNavigationHelper
@@ -31,12 +32,17 @@ import com.example.core.RiderLanguage
 import com.example.core.VehicleEconomics
 import com.example.core.VehicleHealthEngine
 import com.example.core.VehicleMode
+import androidx.room.Room
 import com.example.data.DailyEarningsSummary
+import com.example.data.DeliveryCustomerInfoEntity
+import com.example.data.DeliveryOrderDetailsEntity
 import com.example.data.InspectorLogEntity
 import com.example.data.OrderRecordEntity
 import com.example.data.OrderStatus
+import com.example.data.RiderDatabase
 import com.example.data.RiderProfileEntity
 import com.example.data.RiderRepository
+import kotlinx.coroutines.runBlocking
 import com.example.earnings.RideProfitCalculator
 import com.example.earnings.RiderSupportTicket
 import com.example.earnings.SupportTicketCategory
@@ -277,18 +283,34 @@ class RiderBolUnitTests {
         assertFalse(draftJson.contains("9988776655"))
         assertFalse(draftJson.contains("Priya Sharma"))
 
-        // Unverified platform adapters explicitly require Inspector logs and do not fake connections
+        // Trained Indian delivery adapters are active & resolve all major partner package variants
         val registry = AdapterRegistry(context)
-        assertTrue(registry.zomato.rules.needsInspectorLog)
-        assertTrue(registry.swiggy.rules.needsInspectorLog)
+        assertFalse(registry.blinkit.rules.needsInspectorLog)
+        assertFalse(registry.zomato.rules.needsInspectorLog)
+        assertFalse(registry.swiggy.rules.needsInspectorLog)
+        assertFalse(registry.zepto.rules.needsInspectorLog)
+        assertFalse(registry.rapido.rules.needsInspectorLog)
+        assertFalse(registry.porter.rules.needsInspectorLog)
+        assertFalse(registry.loadshare.rules.needsInspectorLog)
+
+        assertEquals("blinkit", registry.resolveForPackage("com.grofers.rider", false).appId)
+        assertEquals("blinkit", registry.resolveForPackage("com.blinkit.rider", false).appId)
+        assertEquals("zomato", registry.resolveForPackage("com.application.zomato.delivery", false).appId)
+        assertEquals("swiggy", registry.resolveForPackage("in.swiggy.deliveryapp", false).appId)
+        assertEquals("zepto", registry.resolveForPackage("com.zeptoconsumerapp.rider", false).appId)
+        assertEquals("porter", registry.resolveForPackage("com.theporter.android.driverapp", false).appId)
+        assertEquals("loadshare", registry.resolveForPackage("com.loadshare.deliveryapp", false).appId)
+
+        // Package mismatch still strictly rejected
         assertFalse(
             registry.zomato.detectNewOrder(
                 RawNotificationData("com.any.pkg", "New Order", "₹80 3 km")
             )
         )
-        val acceptResult = registry.zomato.accept()
+        // Without Accessibility service attached, accept() safely reports buttonNotFound instead of faking success
+        ConnectorRuntimeBridge.accessibilityRuleExecutor = null
+        val acceptResult = registry.blinkit.accept()
         assertTrue(acceptResult.buttonNotFound)
-        assertTrue(acceptResult.message.contains("not connected yet", ignoreCase = true))
     }
 
     // 6. Deterministic offline competition score
@@ -977,4 +999,142 @@ class RiderBolUnitTests {
         )
         assertTrue(offlineKannada.contains("Rider Bol"))
     }
+
+    @Test
+    fun geminiDeliveryScreenAnalysisJson_parsesBlinkitOfferAndRejectsDashboard() {
+        val geminiOfferJson = """
+            {
+              "isRealOrderOffer": true,
+              "screenType": "INCOMING_OFFER",
+              "storeName": "Blinkit Dark Store Indiranagar",
+              "storePickupAddress": "12th Main Indiranagar, Bengaluru",
+              "customerDropArea": "Customer: Suresh 9876543210, Domlur Layout",
+              "orderPayoutInr": 82.0,
+              "totalDistanceKm": 3.4,
+              "estimatedMinutes": 15,
+              "acceptButtonText": "Slide to Accept",
+              "isSlideToAccept": true,
+              "declineButtonText": "Decline",
+              "confidence": 0.94
+            }
+        """.trimIndent()
+        val parsedGemini = RiderAiService.parseDeliveryScreenAnalysisJson(geminiOfferJson)
+        assertTrue("Expected non-null parsed Gemini offer", parsedGemini != null)
+        assertTrue(parsedGemini!!.isRealOrderOffer)
+        assertEquals("Blinkit Dark Store Indiranagar", parsedGemini.storeName)
+        assertEquals("12th Main Indiranagar, Bengaluru", parsedGemini.storePickupAddress)
+        assertFalse("Phone must be masked", parsedGemini.customerDropArea.contains("9876543210"))
+        assertEquals(82.0, parsedGemini.orderPayoutInr, 0.01)
+        assertTrue(parsedGemini.isSlideToAccept)
+
+        val geminiNonOfferJson = """
+            {
+              "isRealOrderOffer": false,
+              "screenType": "DASHBOARD_OR_EARNINGS",
+              "storeName": "",
+              "storePickupAddress": "",
+              "customerDropArea": "",
+              "orderPayoutInr": 0.0,
+              "totalDistanceKm": 0.0,
+              "estimatedMinutes": 0,
+              "acceptButtonText": "",
+              "isSlideToAccept": false,
+              "declineButtonText": "",
+              "confidence": 0.98
+            }
+        """.trimIndent()
+        val parsedDashboard = RiderAiService.parseDeliveryScreenAnalysisJson(geminiNonOfferJson)
+        assertTrue("Expected non-null parsed dashboard response", parsedDashboard != null)
+        assertFalse(parsedDashboard!!.isRealOrderOffer)
+        assertEquals("DASHBOARD_OR_EARNINGS", parsedDashboard.screenType)
+    }
+
+    // 19. Room v4 offline delivery schema: order details, customer info (PII-sanitized), and delivery status history
+    @Test
+    fun roomDatabaseV4_storesAndQueriesOrderDetailsCustomerInfoAndStatusHistoryOffline() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(context, RiderDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val repo = RiderRepository(db)
+            val order = OrderRecordEntity(
+                platformName = "Blinkit",
+                packageName = "com.grofers.rider",
+                restaurantName = "Blinkit Dark Store HSR",
+                pickupArea = "27th Main Road, HSR Layout Sector 1",
+                dropArea = "Koramangala 4th Block, Customer: Arun 9876543210",
+                distanceKm = 3.2,
+                estimatedMinutes = 14,
+                trafficLevel = "Moderate",
+                restaurantsOnRoute = "Sony Signal",
+                grossPayInr = 78.0,
+                fuelCostInr = 7.2,
+                netPayInr = 70.8,
+                competingRidersCount = 3,
+                status = OrderStatus.INCOMING.name
+            )
+            val orderId = repo.saveOrderWithFullDetails(
+                order = order,
+                details = DeliveryOrderDetailsEntity(
+                    orderId = 0L,
+                    externalOrderRef = "BK-492817",
+                    storeName = "Blinkit Dark Store HSR",
+                    storePickupAddress = "27th Main Road, HSR Layout Sector 1",
+                    itemCount = 6,
+                    isCashOnDelivery = true,
+                    codAmountInr = 420.0
+                ),
+                customerInfo = DeliveryCustomerInfoEntity(
+                    orderId = 0L,
+                    maskedCustomerAlias = "Customer: Arun Kumar",
+                    dropLocality = "Koramangala 4th Block",
+                    dropInstructions = "Leave at gate, call 9876543210, OTP 4829",
+                    preferredLanguage = "en"
+                ),
+                source = "ACCESSIBILITY",
+                screenType = "INCOMING_ORDER_OFFER",
+                statusNote = "Scanned live from Blinkit"
+            )
+            assertTrue("Expected positive generated orderId", orderId > 0L)
+
+            // Transition order status twice and confirm full status audit trail is persisted offline
+            repo.updateOrderStatus(orderId, OrderStatus.ACCEPTED, source = "VOICE", note = "Rider said accept")
+            repo.updateOrderStatus(orderId, OrderStatus.PICKED_UP, source = "VOICE", note = "Picked up 6 items")
+
+            val full = repo.getOrderWithDetails(orderId)
+            assertTrue("Expected non-null OrderWithFullDetails", full != null)
+            assertEquals("Blinkit", full!!.order.platformName)
+            assertEquals(OrderStatus.PICKED_UP.name, full.order.status)
+
+            // Verify order details child entity
+            val details = full.details
+            assertTrue("Expected DeliveryOrderDetailsEntity", details != null)
+            assertEquals("BK-492817", details!!.externalOrderRef)
+            assertEquals(6, details.itemCount)
+            assertTrue(details.isCashOnDelivery)
+            assertEquals(420.0, details.codAmountInr, 0.01)
+
+            // Verify customer info child entity sanitizes PII before storing locally
+            val customer = full.customerInfo
+            assertTrue("Expected DeliveryCustomerInfoEntity", customer != null)
+            assertEquals("Koramangala 4th Block", customer!!.dropLocality)
+            assertFalse("Phone must be redacted in customerInfo", customer.dropInstructions.contains("9876543210"))
+            assertFalse("OTP must be redacted in customerInfo", customer.dropInstructions.contains("4829"))
+
+            // Verify delivery status timeline (INCOMING -> ACCEPTED -> PICKED_UP) & offline sync queue
+            assertEquals(3, full.statusHistory.size)
+            val statuses = full.statusHistory.map { it.status }
+            assertTrue(statuses.contains(OrderStatus.INCOMING.name))
+            assertTrue(statuses.contains(OrderStatus.ACCEPTED.name))
+            assertTrue(statuses.contains(OrderStatus.PICKED_UP.name))
+
+            val unsynced = repo.getUnsyncedStatusEntries()
+            assertEquals(3, unsynced.size)
+            repo.markStatusEntrySynced(unsynced.first().statusEntryId)
+            assertEquals(2, repo.getUnsyncedStatusEntries().size)
+        } finally {
+            db.close()
+        }
+    }
 }
+

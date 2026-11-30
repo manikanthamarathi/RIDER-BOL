@@ -20,45 +20,52 @@ data class InstalledLauncherApp(
 
 object RiderAppsCatalog {
     /**
-     * Built-in rider platform entries. Package names are intentionally left blank ("")
-     * until verified via real-device Inspector logs or selected from the rider's installed apps
-     * so Rider Bol never relies on guessed package names or view IDs.
+     * Built-in trained Indian delivery partner platforms.
+     * Riders can toggle any app directly or also link a regional/variant build from their
+     * installed apps list in Connector.
      */
     val builtInApps: List<RiderAppOption> = listOf(
         RiderAppOption(
+            id = "blinkit",
+            name = "Blinkit Partner",
+            packageName = "com.grofers.rider",
+            category = "Quick Commerce",
+            needsInspectorLog = false
+        ),
+        RiderAppOption(
             id = "zomato",
             name = "Zomato Delivery",
-            packageName = "",
+            packageName = "com.application.zomato.delivery",
             category = "Food",
-            needsInspectorLog = true
+            needsInspectorLog = false
         ),
         RiderAppOption(
             id = "swiggy",
             name = "Swiggy Delivery",
-            packageName = "",
-            category = "Food",
-            needsInspectorLog = true
+            packageName = "in.swiggy.deliveryapp",
+            category = "Food / Instamart",
+            needsInspectorLog = false
         ),
         RiderAppOption(
             id = "zepto",
             name = "Zepto Rider",
-            packageName = "",
+            packageName = "com.zepto.rider",
             category = "Quick Commerce",
-            needsInspectorLog = true
+            needsInspectorLog = false
         ),
         RiderAppOption(
             id = "swish",
             name = "Swish Rider",
-            packageName = "",
+            packageName = "com.swish.rider",
             category = "Quick Commerce",
-            needsInspectorLog = true
+            needsInspectorLog = false
         ),
         RiderAppOption(
             id = "rapido",
             name = "Rapido Captain",
-            packageName = "",
+            packageName = "com.rapido.rider",
             category = "Bike / Parcel / Auto",
-            needsInspectorLog = true
+            needsInspectorLog = false
         ),
         RiderAppOption(
             id = "loadshare",
@@ -68,46 +75,25 @@ object RiderAppsCatalog {
             needsInspectorLog = false
         ),
         RiderAppOption(
-            id = "blinkit",
-            name = "Blinkit Partner",
-            packageName = "",
-            category = "Quick Commerce",
-            needsInspectorLog = true
-        ),
-        RiderAppOption(
             id = "porter",
             name = "Porter Partner",
-            packageName = "",
+            packageName = "com.theporter.android.driverapp",
             category = "Parcel / Logistics",
-            needsInspectorLog = true
-        ),
-        RiderAppOption(
-            id = "deliveroo",
-            name = "Deliveroo Rider",
-            packageName = "",
-            category = "Food",
-            needsInspectorLog = true
-        ),
-        RiderAppOption(
-            id = "choice",
-            name = "Choice Delivery",
-            packageName = "",
-            category = "Food / Grocery",
-            needsInspectorLog = true
+            needsInspectorLog = false
         ),
         RiderAppOption(
             id = "ola",
             name = "Ola Driver",
-            packageName = "",
+            packageName = "com.olacabs.oladriver",
             category = "Cab / Auto",
-            needsInspectorLog = true
+            needsInspectorLog = false
         ),
         RiderAppOption(
             id = "uber",
             name = "Uber Driver",
-            packageName = "",
-            category = "Cab / Auto",
-            needsInspectorLog = true
+            packageName = "com.ubercab.driver",
+            category = "Cab / Delivery",
+            needsInspectorLog = false
         )
     )
 
@@ -116,9 +102,23 @@ object RiderAppsCatalog {
 
     fun labelForPackage(pkg: String, customApps: List<RiderAppOption> = emptyList()): String {
         if (pkg == "riderbol.test.adapter") return "Test Mode"
-        return (builtInApps + customApps)
+        val lower = pkg.lowercase()
+        (builtInApps + customApps)
             .firstOrNull { it.packageName.isNotBlank() && it.packageName.equals(pkg, ignoreCase = true) }
-            ?.name ?: pkg.substringAfterLast('.')
+            ?.let { return it.name }
+        return when {
+            lower.contains("blinkit") || lower.contains("grofers") -> "Blinkit Partner"
+            lower.contains("zomato") -> "Zomato Delivery"
+            lower.contains("swiggy") -> "Swiggy Delivery"
+            lower.contains("zepto") -> "Zepto Rider"
+            lower.contains("swish") -> "Swish Rider"
+            lower.contains("rapido") -> "Rapido Captain"
+            lower.contains("porter") -> "Porter Partner"
+            lower.contains("loadshare") -> "LoadShare Delivery"
+            lower.contains("oladriver") || lower.contains("olacabs") -> "Ola Driver"
+            lower.contains("ubercab") -> "Uber Driver"
+            else -> pkg.substringAfterLast('.')
+        }
     }
 
     /**

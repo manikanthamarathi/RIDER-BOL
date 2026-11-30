@@ -1,16 +1,32 @@
 package com.example.connector
 
+import android.graphics.Rect
 import android.os.Bundle
 import android.view.accessibility.AccessibilityNodeInfo
+
+/**
+ * Callback backed by `AccessibilityService.dispatchGesture` for:
+ * - Left-to-right **Slide-to-Accept / Swipe-to-Accept** sliders (Blinkit, Zomato, Swiggy, Zepto)
+ * - Coordinate tap fallback when custom Flutter/Compose/React Native buttons ignore `ACTION_CLICK`
+ */
+fun interface AccessibilityGestureDispatcher {
+    fun dispatchStroke(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long
+    ): Boolean
+}
 
 /**
  * Safe Tier 2 user-initiated Accessibility UI helper.
  *
  * Strictly enforces:
  * - Package allow-list verification (only runs on delivery apps ticked by the rider).
- * - Null safety, visibility/enabled checks, and parent-clickable traversal when labels
- *   sit inside non-clickable child TextViews.
- * - Explicit failure reporting so Rider Bol never pretends a tap succeeded.
+ * - Null safety, visibility/enabled checks, parent-clickable traversal, AND
+ *   Slide-to-Accept / coordinate tap gesture fallback for modern Indian delivery apps.
+ * - Explicit failure reporting so Rider Bol never pretends an action succeeded.
  */
 object AccessibilityActionHelper {
 
@@ -19,7 +35,9 @@ object AccessibilityActionHelper {
         allowedPackages: Set<String>,
         actionLabel: String,
         candidateLabels: List<String>,
-        candidateViewIds: List<String> = emptyList()
+        candidateViewIds: List<String> = emptyList(),
+        preferSlideGesture: Boolean = false,
+        gestureDispatcher: AccessibilityGestureDispatcher? = null
     ): ActionDispatchResult {
         if (root == null) {
             return ActionDispatchResult(
@@ -37,32 +55,106 @@ object AccessibilityActionHelper {
             )
         }
 
-        val target = findSafeClickableNode(root, candidateLabels, candidateViewIds)
+        // First search clickable nodes; if not found (custom slider or Flutter/RN view), search visible text nodes too
+        val clickableTarget = findSafeClickableNode(root, candidateLabels, candidateViewIds)
+        val rawTarget = clickableTarget ?: findMatchingVisibleNode(root, candidateLabels, candidateViewIds)
             ?: return ActionDispatchResult(
                 dispatchedViaAccessibility = false,
                 buttonNotFound = true,
                 message = "Could not find the $actionLabel button on screen. Please tap it manually when safe."
             )
 
-        val clicked = runCatching { target.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
-            .getOrDefault(false)
-        val matchedLabel = target.text?.toString()?.takeIf { it.isNotBlank() }
-            ?: target.contentDescription?.toString()?.takeIf { it.isNotBlank() }
-            ?: actionLabel
+        val matchedLabel = extractNodeLabel(rawTarget).ifBlank { actionLabel }
+        val bounds = Rect()
+        rawTarget.getBoundsInScreen(bounds)
 
-        return if (clicked) {
-            ActionDispatchResult(
+        val looksLikeSlider = preferSlideGesture ||
+            matchedLabel.contains("slide", ignoreCase = true) ||
+            matchedLabel.contains("swipe", ignoreCase = true) ||
+            rawTarget.className?.toString()?.contains("SeekBar", ignoreCase = true) == true ||
+            rawTarget.viewIdResourceName?.contains("slide", ignoreCase = true) == true ||
+            rawTarget.viewIdResourceName?.contains("swipe", ignoreCase = true) == true
+
+        // 1. Handle Slide-to-Accept / Swipe-to-Accept sliders via smooth left-to-right gesture
+        if (looksLikeSlider && gestureDispatcher != null && bounds.width() >= 140 && bounds.height() >= 30) {
+            // Walk up once if the text node itself is narrow inside a wider slider bar
+            val sliderBounds = resolveSliderTrackBounds(rawTarget, bounds)
+            val startX = sliderBounds.left + sliderBounds.width() * 0.12f
+            val endX = sliderBounds.right - sliderBounds.width() * 0.08f
+            val midY = sliderBounds.exactCenterY()
+            val swiped = runCatching {
+                gestureDispatcher.dispatchStroke(startX, midY, endX, midY, 340L)
+            }.getOrDefault(false)
+            if (swiped) {
+                return ActionDispatchResult(
+                    dispatchedViaAccessibility = true,
+                    buttonNotFound = false,
+                    message = "Swiped '$matchedLabel' in your delivery app."
+                )
+            }
+        }
+
+        // 2. Standard Accessibility ACTION_CLICK
+        val clicked = clickableTarget != null &&
+            runCatching { clickableTarget.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+                .getOrDefault(false)
+        if (clicked) {
+            return ActionDispatchResult(
                 dispatchedViaAccessibility = true,
                 buttonNotFound = false,
                 message = "Tapped '$matchedLabel' in your delivery app."
             )
-        } else {
-            ActionDispatchResult(
-                dispatchedViaAccessibility = false,
-                buttonNotFound = true,
-                message = "Button '$matchedLabel' did not respond — please tap it manually when safe."
-            )
         }
+
+        // 3. Coordinate tap gesture fallback (essential for Blinkit/Zepto custom views & Compose/Flutter buttons)
+        if (gestureDispatcher != null && bounds.width() > 8 && bounds.height() > 8) {
+            val cx = bounds.exactCenterX()
+            val cy = bounds.exactCenterY()
+            val tapped = runCatching {
+                gestureDispatcher.dispatchStroke(cx, cy, cx, cy, 80L)
+            }.getOrDefault(false)
+            if (tapped) {
+                return ActionDispatchResult(
+                    dispatchedViaAccessibility = true,
+                    buttonNotFound = false,
+                    message = "Tapped '$matchedLabel' in your delivery app."
+                )
+            }
+        }
+
+        return ActionDispatchResult(
+            dispatchedViaAccessibility = false,
+            buttonNotFound = true,
+            message = "Button '$matchedLabel' did not respond — please tap it manually when safe."
+        )
+    }
+
+    private fun resolveSliderTrackBounds(node: AccessibilityNodeInfo, currentBounds: Rect): Rect {
+        var best = Rect(currentBounds)
+        var parent = node.parent
+        var hops = 0
+        while (parent != null && hops < 3) {
+            val pRect = Rect()
+            parent.getBoundsInScreen(pRect)
+            if (pRect.width() > best.width() && pRect.height() <= best.height() * 3 && pRect.height() <= 260) {
+                best = pRect
+            }
+            parent = parent.parent
+            hops++
+        }
+        return best
+    }
+
+    private fun extractNodeLabel(node: AccessibilityNodeInfo): String {
+        val direct = node.text?.toString()?.trim().orEmpty()
+        if (direct.isNotBlank()) return direct
+        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        if (desc.isNotBlank()) return desc
+        for (i in 0 until node.childCount) {
+            val childTxt = node.getChild(i)?.text?.toString()?.trim().orEmpty()
+            if (childTxt.isNotBlank()) return childTxt
+        }
+        return ""
     }
 
     fun safeTypeAndSendChat(
@@ -70,7 +162,8 @@ object AccessibilityActionHelper {
         allowedPackages: Set<String>,
         messageText: String,
         sendLabels: List<String>,
-        sendViewIds: List<String> = emptyList()
+        sendViewIds: List<String> = emptyList(),
+        gestureDispatcher: AccessibilityGestureDispatcher? = null
     ): ActionDispatchResult {
         if (root == null) {
             return ActionDispatchResult(
@@ -106,12 +199,16 @@ object AccessibilityActionHelper {
             )
         }
 
-        val sendNode = findSafeClickableNode(root, sendLabels, sendViewIds)
-        val sent = sendNode != null && runCatching {
-            sendNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        }.getOrDefault(false)
+        val sendResult = safeClickMatchingNode(
+            root = root,
+            allowedPackages = allowedPackages,
+            actionLabel = "Send",
+            candidateLabels = sendLabels,
+            candidateViewIds = sendViewIds,
+            gestureDispatcher = gestureDispatcher
+        )
 
-        return if (sent) {
+        return if (sendResult.dispatchedViaAccessibility) {
             ActionDispatchResult(
                 dispatchedViaAccessibility = true,
                 buttonNotFound = false,
@@ -132,7 +229,7 @@ object AccessibilityActionHelper {
         viewIds: List<String>,
         depth: Int = 0
     ): AccessibilityNodeInfo? {
-        if (node == null || depth > 14) return null
+        if (node == null || depth > 16) return null
 
         val text = node.text?.toString().orEmpty()
         val desc = node.contentDescription?.toString().orEmpty()
@@ -145,7 +242,7 @@ object AccessibilityActionHelper {
         if (idMatched || textMatched) {
             var candidate: AccessibilityNodeInfo? = node
             var hops = 0
-            while (candidate != null && hops < 5) {
+            while (candidate != null && hops < 6) {
                 if (candidate.isClickable && candidate.isEnabled && candidate.isVisibleToUser) {
                     return candidate
                 }
@@ -161,8 +258,35 @@ object AccessibilityActionHelper {
         return null
     }
 
+    fun findMatchingVisibleNode(
+        node: AccessibilityNodeInfo?,
+        keywords: List<String>,
+        viewIds: List<String>,
+        depth: Int = 0
+    ): AccessibilityNodeInfo? {
+        if (node == null || depth > 16) return null
+
+        val text = node.text?.toString().orEmpty()
+        val desc = node.contentDescription?.toString().orEmpty()
+        val id = node.viewIdResourceName.orEmpty()
+        val combined = "$text $desc".lowercase()
+
+        val idMatched = viewIds.any { it.isNotBlank() && id.endsWith(it, ignoreCase = true) }
+        val textMatched = keywords.any { it.isNotBlank() && combined.contains(it.lowercase()) }
+
+        if ((idMatched || textMatched) && node.isVisibleToUser) {
+            return node
+        }
+
+        for (i in 0 until node.childCount) {
+            val found = findMatchingVisibleNode(node.getChild(i), keywords, viewIds, depth + 1)
+            if (found != null) return found
+        }
+        return null
+    }
+
     fun findEditableNode(node: AccessibilityNodeInfo?, depth: Int = 0): AccessibilityNodeInfo? {
-        if (node == null || depth > 14) return null
+        if (node == null || depth > 16) return null
         if (node.isEditable && node.isEnabled && node.isVisibleToUser) return node
         for (i in 0 until node.childCount) {
             val found = findEditableNode(node.getChild(i), depth + 1)

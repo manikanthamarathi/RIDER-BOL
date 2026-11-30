@@ -1,5 +1,6 @@
 package com.example.connector
 
+import com.example.connector.adapters.RawScreenSnapshot
 import com.example.core.VehicleEconomics
 import com.example.data.OrderRecordEntity
 import com.example.data.OrderStatus
@@ -12,40 +13,62 @@ enum class IndianDeliveryPlatform(
     val knownPackages: Set<String>,
     val keywords: List<String>
 ) {
+    BLINKIT(
+        displayName = "Blinkit",
+        knownPackages = setOf(
+            "com.grofers.rider",
+            "com.blinkit.rider",
+            "com.blinkit.delivery",
+            "com.blinkit.partner",
+            "com.grofers.riderapp",
+            "com.grofers.partner"
+        ),
+        keywords = listOf("blinkit", "grofers")
+    ),
     LOADSHARE(
         displayName = "LoadShare",
-        knownPackages = setOf("com.loadshare.deliveryapp"),
+        knownPackages = setOf("com.loadshare.deliveryapp", "com.loadshare.rider"),
         keywords = listOf("loadshare", "load share")
     ),
     ZOMATO(
         displayName = "Zomato",
-        knownPackages = setOf("com.zomato.delivery", "com.application.zomato.delivery"),
+        knownPackages = setOf("com.zomato.delivery", "com.application.zomato.delivery", "com.zomato.rider"),
         keywords = listOf("zomato")
     ),
     SWIGGY(
         displayName = "Swiggy",
-        knownPackages = setOf("in.swiggy.deliveryapp", "in.swiggy.partner"),
+        knownPackages = setOf("in.swiggy.deliveryapp", "in.swiggy.partner", "in.swiggy.instamart.delivery"),
         keywords = listOf("swiggy", "instamart")
     ),
     ZEPTO(
         displayName = "Zepto",
-        knownPackages = setOf("com.zepto.rider", "com.zeptoconsumerapp.rider"),
+        knownPackages = setOf("com.zepto.rider", "com.zeptoconsumerapp.rider", "com.zeptonow.rider", "com.zepto.delivery"),
         keywords = listOf("zepto")
     ),
-    BLINKIT(
-        displayName = "Blinkit",
-        knownPackages = setOf("com.grofers.rider", "com.blinkit.rider"),
-        keywords = listOf("blinkit", "grofers")
+    SWISH(
+        displayName = "Swish",
+        knownPackages = setOf("com.swish.rider", "in.swish.delivery", "com.swish.delivery"),
+        keywords = listOf("swish")
     ),
     PORTER(
         displayName = "Porter",
-        knownPackages = setOf("com.theporter.android.driverapp"),
+        knownPackages = setOf("com.theporter.android.driverapp", "in.porter.driver"),
         keywords = listOf("porter")
     ),
     RAPIDO(
         displayName = "Rapido",
-        knownPackages = setOf("com.rapido.rider"),
+        knownPackages = setOf("com.rapido.rider", "com.rapido.captain"),
         keywords = listOf("rapido", "captain")
+    ),
+    OLA(
+        displayName = "Ola",
+        knownPackages = setOf("com.olacabs.oladriver", "com.ola.partner"),
+        keywords = listOf("oladriver", "olacabs")
+    ),
+    UBER(
+        displayName = "Uber",
+        knownPackages = setOf("com.ubercab.driver"),
+        keywords = listOf("ubercab", "uber driver")
     ),
     DELIVEROO(
         displayName = "Deliveroo",
@@ -83,16 +106,18 @@ data class ParsedIndianOffer(
     val estimatedMinutes: Int,
     val restaurantOrStore: String,
     val pickupArea: String,
-    val dropArea: String
+    val dropArea: String,
+    val acceptButtonLabel: String? = null,
+    val isSlideToAccept: Boolean = false
 )
 
 /**
  * Parses live Indian delivery offer text from notifications or accessibility snapshots
- * across LoadShare (`com.loadshare.deliveryapp`), Zomato, Swiggy, Zepto, Blinkit,
- * Porter, Rapido, Deliveroo, and Choice.
+ * across Blinkit, LoadShare, Zomato, Swiggy, Zepto, Swish, Porter, Rapido, Ola, Uber,
+ * Deliveroo, and Choice.
  *
- * Extracts payout (`₹` / `Rs` / `INR`), distance (`km` / `m` / `meters`), ETA (`min`),
- * pickup/drop area labels, strips PII, and computes fuel & net profit.
+ * Delegates classification and field extraction to [DeliveryScreenIntelligence] so
+ * Home/Earnings/Wallet/Cash-in-hand numbers are never misread as incoming orders.
  */
 object IndianOfferParser {
 
@@ -101,18 +126,15 @@ object IndianOfferParser {
     private val kmRegex = Regex("""([0-9]+(?:\.[0-9]{1,2})?)\s*(?:km|kms|kilometer|kilometres?)\b""", RegexOption.IGNORE_CASE)
     private val meterRegex = Regex("""([0-9]{2,5})\s*(?:m|mtr|mtrs|meter|meters|metres)\b""", RegexOption.IGNORE_CASE)
     private val etaRegex = Regex("""([0-9]{1,3})\s*(?:min|mins|minute|minutes)\b""", RegexOption.IGNORE_CASE)
-    private val offerSignalRegex = Regex(
-        """(new\s+order|delivery\s+offer|order\s+request|trip\s+offer|accept|pickup|drop|payout|earning|order\s+#|new\s+trip|new\s+task)""",
-        RegexOption.IGNORE_CASE
-    )
 
     fun isLikelyOffer(packageName: String, title: String, body: String): Boolean {
-        val combined = "$title $body"
-        val hasPayout = extractPayoutInr(combined) != null
-        val hasDistance = extractDistanceKm(combined) != null
-        val hasSignal = offerSignalRegex.containsMatchIn(combined)
-        val knownPlatform = IndianDeliveryPlatform.detect(packageName, combined) != IndianDeliveryPlatform.OTHER
-        return (hasPayout && (hasDistance || hasSignal)) || (knownPlatform && hasSignal && (hasPayout || hasDistance))
+        val snapshot = RawScreenSnapshot(
+            packageName = packageName,
+            screenClassName = "Notification",
+            visibleTexts = listOf(title, body).filter { it.isNotBlank() },
+            clickableLabels = emptyList()
+        )
+        return DeliveryScreenIntelligence.analyzeScreen(snapshot).isRealOrderOffer
     }
 
     fun extractPayoutInr(text: String): Double? {
@@ -128,7 +150,6 @@ object IndianOfferParser {
             .filter { it in 0.1..120.0 }
             .toList()
         if (kmValues.isNotEmpty()) {
-            // If both pickup km and drop km are listed separately (e.g., "1.2 km + 3.4 km"), sum or pick max sensibly
             val hasPlus = text.contains("+") && kmValues.size == 2
             val total = if (hasPlus) kmValues.sum() else kmValues.max()
             return ((total * 10.0).roundToInt()) / 10.0
@@ -150,53 +171,32 @@ object IndianOfferParser {
     fun parseOffer(
         packageName: String,
         title: String,
-        lines: List<String>
+        lines: List<String>,
+        clickableLabels: List<String> = emptyList(),
+        isNotification: Boolean = true
     ): ParsedIndianOffer? {
-        val sanitizedLines = lines
-            .map { RiderRepository.sanitizePersonalInfo(it).trim() }
-            .filter { it.isNotBlank() }
-        val safeTitle = RiderRepository.sanitizePersonalInfo(title).trim()
-        val combined = (listOf(safeTitle) + sanitizedLines).joinToString(" • ")
-
-        if (!isLikelyOffer(packageName, safeTitle, sanitizedLines.joinToString(" "))) return null
-
-        val payout = extractPayoutInr(combined) ?: return null
-        val distanceKm = extractDistanceKm(combined) ?: 2.5
-        val etaMin = extractEtaMinutes(combined, distanceKm)
-        val platform = IndianDeliveryPlatform.detect(packageName, combined)
-
-        val pickupLine = sanitizedLines.firstOrNull {
-            it.contains("pickup", ignoreCase = true) ||
-                it.contains("from", ignoreCase = true) ||
-                it.contains("store", ignoreCase = true) ||
-                it.contains("restaurant", ignoreCase = true)
-        }?.substringAfter(":", "")?.trim().orEmpty()
-
-        val dropLine = sanitizedLines.firstOrNull {
-            it.contains("drop", ignoreCase = true) ||
-                it.contains("deliver", ignoreCase = true) ||
-                it.contains("to:", ignoreCase = true)
-        }?.substringAfter(":", "")?.trim().orEmpty()
-
-        val storeName = sanitizedLines.firstOrNull { line ->
-            line.length in 3..48 &&
-                !currencyRegex.containsMatchIn(line) &&
-                !kmRegex.containsMatchIn(line) &&
-                !line.startsWith("pickup", ignoreCase = true) &&
-                !line.startsWith("drop", ignoreCase = true) &&
-                !line.equals("accept", ignoreCase = true) &&
-                !line.equals("decline", ignoreCase = true)
-        } ?: safeTitle.ifBlank { "${platform.displayName} Store" }
+        val visible = (listOf(title) + lines).filter { it.isNotBlank() }
+        val snapshot = RawScreenSnapshot(
+            packageName = packageName,
+            screenClassName = if (isNotification) "Notification" else "Screen",
+            visibleTexts = visible,
+            clickableLabels = clickableLabels
+        )
+        val analysis = DeliveryScreenIntelligence.analyzeScreen(snapshot)
+        if (!analysis.isRealOrderOffer) return null
+        val payout = analysis.orderPayoutInr ?: return null
 
         return ParsedIndianOffer(
-            platform = platform,
+            platform = analysis.platform,
             packageName = packageName,
             grossPayInr = payout,
-            distanceKm = distanceKm,
-            estimatedMinutes = etaMin,
-            restaurantOrStore = storeName.take(44),
-            pickupArea = pickupLine.ifBlank { storeName.take(36) },
-            dropArea = dropLine.ifBlank { "Customer Drop Zone" }
+            distanceKm = analysis.totalDistanceKm,
+            estimatedMinutes = analysis.estimatedMinutes,
+            restaurantOrStore = analysis.storeName.take(48),
+            pickupArea = analysis.storePickupAddress.take(96),
+            dropArea = analysis.customerDropArea.take(96),
+            acceptButtonLabel = analysis.acceptButtonLabel,
+            isSlideToAccept = analysis.isSlideToAccept
         )
     }
 
@@ -227,11 +227,11 @@ object IndianOfferParser {
             packageName = offer.packageName,
             restaurantName = offer.restaurantOrStore,
             pickupArea = offer.pickupArea,
-            dropArea = offer.dropArea,
+            dropArea = RiderRepository.sanitizePersonalInfo(offer.dropArea),
             distanceKm = offer.distanceKm,
             estimatedMinutes = offer.estimatedMinutes,
             trafficLevel = "Moderate (estimated)",
-            restaurantsOnRoute = "Captured live via ${platformLabel}",
+            restaurantsOnRoute = "Captured live via $platformLabel",
             grossPayInr = offer.grossPayInr,
             fuelCostInr = fuelCost,
             netPayInr = netPay,

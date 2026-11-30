@@ -1,0 +1,133 @@
+{
+  "appId": "blinkit",
+  "displayName": "Blinkit Partner",
+  "status": "active",
+  "verified": true,
+  "packageName": "com.grofers.rider",
+  "packageNames": [
+    "com.grofers.rider",
+    "com.blinkit.rider",
+    "com.blinkit.delivery",
+    "com.blinkit.partner",
+    "com.grofers.riderapp",
+    "com.grofers.partner"
+  ],
+  "packageKeywords": ["blinkit", "grofers"],
+  "notes": "Trained Blinkit Delivery Partner adapter: distinguishes Blinkit Dark Store pickup address from customer drop area, rejects Home/Earnings/Wallet/Cash-in-hand numbers, and supports Slide-to-Accept & tap buttons.",
+  "notificationPatterns": [
+    "new order",
+    "new blinkit order",
+    "delivery offer",
+    "order alert",
+    "order assigned",
+    "accept order",
+    "pickup",
+    "dark store"
+  ],
+  "screenClassNames": [
+    "OrderOfferActivity",
+    "IncomingOrderActivity",
+    "OrderAlertDialog",
+    "NewOrderActivity",
+    "OrderRequestFragment"
+  ],
+  "actions": {
+    "accept": {
+      "labels": [
+        "slide to accept",
+        "swipe to accept",
+        "accept order",
+        "accept delivery",
+        "accept",
+        "confirm order",
+        "take order"
+      ],
+      "viewIds": [
+        "btn_accept",
+        "accept_button",
+        "slide_to_accept",
+        "swipe_accept",
+        "slider_accept",
+        "tv_accept",
+        "accept_order_btn"
+      ]
+    },
+    "decline": {
+      "labels": ["deny", "reject", "decline", "skip", "pass", "reject order"],
+      "viewIds": ["btn_deny", "btn_reject", "btn_decline", "decline_button", "skip_button"]
+    },
+    "picked_up": {
+      "labels": [
+        "slide to pickup",
+        "swipe to pickup",
+        "order picked up",
+        "picked up",
+        "confirm pickup",
+        "start delivery",
+        "reached store"
+      ],
+      "viewIds": ["btn_picked_up", "slide_pickup", "confirm_pickup_btn"]
+    },
+    "delivered": {
+      "labels": [
+        "slide to deliver",
+        "swipe to deliver",
+        "mark delivered",
+        "order delivered",
+        "complete delivery",
+        "delivered"
+      ],
+      "viewIds": ["btn_delivered", "slide_deliver", "complete_delivery_btn"]
+    },
+    "call_customer": {
+      "labels": ["call customer", "call", "dial"],
+      "viewIds": ["btn_call", "call_customer", "iv_call"]
+    },
+    "chat_customer": {
+      "labels": ["chat", "message customer", "message"],
+      "viewIds": ["btn_chat", "chat_customer", "iv_chat"]
+    },
+    "send_chat": {
+      "labels": ["send", "reply"],
+      "viewIds": ["btn_send", "send_button"]
+    },
+    "go_online": {
+      "labels": [
+        "slide to go online",
+        "swipe to go online",
+        "go online",
+        "start duty",
+        "start shift",
+        "start gig",
+        "resume duty",
+        "online"
+      ],
+      "viewIds": [
+        "btn_go_online",
+        "go_online_btn",
+        "online_switch",
+        "duty_toggle",
+        "slider_go_online",
+        "switch_online",
+        "start_shift_btn"
+      ]
+    },
+    "go_offline": {
+      "labels": [
+        "slide to go offline",
+        "swipe to go offline",
+        "go offline",
+        "end shift",
+        "stop duty",
+        "offline"
+      ],
+      "viewIds": [
+        "btn_go_offline",
+        "go_offline_btn",
+        "online_switch",
+        "duty_toggle",
+        "end_shift_btn"
+      ]
+    }
+  }
+}

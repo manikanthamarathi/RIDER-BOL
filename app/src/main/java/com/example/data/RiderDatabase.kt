@@ -11,15 +11,21 @@ import androidx.sqlite.db.SupportSQLiteDatabase
     entities = [
         RiderProfileEntity::class,
         InspectorLogEntity::class,
-        OrderRecordEntity::class
+        OrderRecordEntity::class,
+        DeliveryOrderDetailsEntity::class,
+        DeliveryCustomerInfoEntity::class,
+        DeliveryStatusHistoryEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class RiderDatabase : RoomDatabase() {
     abstract fun profileDao(): RiderProfileDao
     abstract fun inspectorLogDao(): InspectorLogDao
     abstract fun orderRecordDao(): OrderRecordDao
+    abstract fun orderDetailsDao(): DeliveryOrderDetailsDao
+    abstract fun customerInfoDao(): DeliveryCustomerInfoDao
+    abstract fun deliveryStatusHistoryDao(): DeliveryStatusHistoryDao
 
     companion object {
         @Volatile
@@ -51,13 +57,88 @@ abstract class RiderDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE rider_profile ADD COLUMN voiceMatchEnabled INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE rider_profile ADD COLUMN roadNoiseSuppressionLevel INTEGER NOT NULL DEFAULT 2")
+                db.execSQL("ALTER TABLE rider_profile ADD COLUMN calibratedVoiceFloorRms REAL NOT NULL DEFAULT 460.0")
+                db.execSQL("ALTER TABLE rider_profile ADD COLUMN calibratedVoiceZcrMin REAL NOT NULL DEFAULT 0.03")
+                db.execSQL("ALTER TABLE rider_profile ADD COLUMN calibratedVoiceZcrMax REAL NOT NULL DEFAULT 0.34")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `delivery_order_details` (
+                        `detailId` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `orderId` INTEGER NOT NULL,
+                        `externalOrderRef` TEXT NOT NULL,
+                        `storeName` TEXT NOT NULL,
+                        `storePickupAddress` TEXT NOT NULL,
+                        `storeLandmark` TEXT NOT NULL,
+                        `itemSummary` TEXT NOT NULL,
+                        `itemCount` INTEGER NOT NULL,
+                        `isCashOnDelivery` INTEGER NOT NULL,
+                        `codAmountInr` REAL NOT NULL,
+                        `pickupDistanceKm` REAL NOT NULL,
+                        `dropDistanceKm` REAL NOT NULL,
+                        `isSlideToAccept` INTEGER NOT NULL,
+                        `acceptButtonLabel` TEXT NOT NULL,
+                        `aiConfidence` REAL NOT NULL,
+                        `offlineNotes` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        FOREIGN KEY(`orderId`) REFERENCES `order_records`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_delivery_order_details_orderId` ON `delivery_order_details` (`orderId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `delivery_customer_info` (
+                        `customerInfoId` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `orderId` INTEGER NOT NULL,
+                        `maskedCustomerAlias` TEXT NOT NULL,
+                        `dropLocality` TEXT NOT NULL,
+                        `dropLandmark` TEXT NOT NULL,
+                        `dropInstructions` TEXT NOT NULL,
+                        `preferredLanguage` TEXT NOT NULL,
+                        `hasMaskedCallSupport` INTEGER NOT NULL,
+                        `lastCustomerMessage` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        FOREIGN KEY(`orderId`) REFERENCES `order_records`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_delivery_customer_info_orderId` ON `delivery_customer_info` (`orderId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `delivery_status_history` (
+                        `statusEntryId` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `orderId` INTEGER NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `screenType` TEXT NOT NULL,
+                        `source` TEXT NOT NULL,
+                        `note` TEXT NOT NULL,
+                        `latitude` REAL NOT NULL,
+                        `longitude` REAL NOT NULL,
+                        `syncedToCloud` INTEGER NOT NULL,
+                        `recordedAt` INTEGER NOT NULL,
+                        FOREIGN KEY(`orderId`) REFERENCES `order_records`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_delivery_status_history_orderId` ON `delivery_status_history` (`orderId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_delivery_status_history_recordedAt` ON `delivery_status_history` (`recordedAt`)")
+            }
+        }
+
         fun getInstance(context: Context): RiderDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     RiderDatabase::class.java,
                     "rider_bol_local.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { INSTANCE = it }

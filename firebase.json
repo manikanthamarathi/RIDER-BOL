@@ -1,7 +1,7 @@
 {
   "firestore": [
     {
-      "database": "ai-studio-android-riderbol-ebf618ab-92ee-4639-83fa-fffddc1ad5ec",
+      "database": "ai-studio-android-riderbol-279dd179-d758-4c79-9c2a-91e8c7e42aea",
       "rules": "firestore.rules"
     }
   ],

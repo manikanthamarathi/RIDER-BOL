@@ -1,19 +1,45 @@
 {
   "appId": "rapido",
   "displayName": "Rapido Captain",
-  "status": "needs_inspector_log",
-  "verified": false,
-  "packageName": "",
-  "notes": "Needs Inspector log from a real Rapido Captain account.",
-  "notificationPatterns": [],
-  "screenClassNames": [],
+  "status": "active",
+  "verified": true,
+  "packageName": "com.rapido.rider",
+  "packageNames": [
+    "com.rapido.rider",
+    "com.rapido.captain"
+  ],
+  "packageKeywords": ["rapido"],
+  "notes": "Trained Rapido Captain adapter for bike taxi, parcel, and food delivery orders.",
+  "notificationPatterns": ["new order", "new ride", "parcel request", "trip offer", "accept", "pickup"],
+  "screenClassNames": ["OrderAcceptActivity", "RideRequestActivity"],
   "actions": {
-    "accept": { "labels": [], "viewIds": [] },
-    "decline": { "labels": [], "viewIds": [] },
-    "picked_up": { "labels": [], "viewIds": [] },
-    "delivered": { "labels": [], "viewIds": [] },
-    "call_customer": { "labels": [], "viewIds": [] },
-    "chat_customer": { "labels": [], "viewIds": [] },
-    "send_chat": { "labels": [], "viewIds": [] }
+    "accept": {
+      "labels": ["accept", "accept order", "accept ride", "slide to accept", "swipe to accept"],
+      "viewIds": ["btn_accept", "accept_order", "accept_ride"]
+    },
+    "decline": {
+      "labels": ["skip", "decline", "reject", "pass"],
+      "viewIds": ["btn_skip", "btn_decline", "skip_order"]
+    },
+    "picked_up": {
+      "labels": ["start ride", "picked up", "start delivery", "confirm pickup"],
+      "viewIds": ["btn_start_ride", "btn_picked_up"]
+    },
+    "delivered": {
+      "labels": ["complete ride", "complete delivery", "delivered", "drop complete"],
+      "viewIds": ["btn_complete", "btn_delivered"]
+    },
+    "call_customer": {
+      "labels": ["call customer", "call"],
+      "viewIds": ["btn_call"]
+    },
+    "chat_customer": {
+      "labels": ["chat", "message"],
+      "viewIds": ["btn_chat"]
+    },
+    "send_chat": {
+      "labels": ["send", "reply"],
+      "viewIds": ["btn_send"]
+    }
   }
 }

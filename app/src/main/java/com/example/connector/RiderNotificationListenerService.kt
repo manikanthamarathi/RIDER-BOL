@@ -66,29 +66,22 @@ class RiderNotificationListenerService : NotificationListenerService() {
                     )
                 }
 
-                val adapter = adapterRegistry.resolveForPackage(packageName, isSimulatedSample = false)
-                val rawNotif = RawNotificationData(
+                val parsedOffer = IndianOfferParser.parseOffer(
                     packageName = packageName,
                     title = title,
-                    body = body,
-                    actionLabels = actionList
+                    lines = listOf(title, body).filter { it.isNotBlank() },
+                    clickableLabels = actionList,
+                    isNotification = true
                 )
-                val parsedOrder = if (adapter.detectNewOrder(rawNotif)) {
-                    val snapshot = RawScreenSnapshot(
-                        packageName = packageName,
-                        screenClassName = "Notification",
-                        visibleTexts = listOf(title, body).filter { it.isNotBlank() },
-                        clickableLabels = actionList
+                if (parsedOffer?.acceptButtonLabel != null) {
+                    ConnectorRuntimeBridge.updateDetectedScreenActionHints(
+                        acceptLabel = parsedOffer.acceptButtonLabel,
+                        declineLabel = null,
+                        isSlideToAccept = parsedOffer.isSlideToAccept
                     )
-                    adapter.parseOrder(snapshot, profile)
-                } else {
-                    IndianOfferParser.parseOffer(
-                        packageName = packageName,
-                        title = title,
-                        lines = listOf(title, body).filter { it.isNotBlank() }
-                    )?.let { offer ->
-                        IndianOfferParser.toOrderRecord(offer, profile, fallbackAppLabel = appLabel)
-                    }
+                }
+                val parsedOrder = parsedOffer?.let { offer ->
+                    IndianOfferParser.toOrderRecord(offer, profile, fallbackAppLabel = appLabel)
                 }
 
                 if (parsedOrder != null) {

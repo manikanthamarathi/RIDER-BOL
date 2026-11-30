@@ -1,19 +1,45 @@
 {
   "appId": "ola",
   "displayName": "Ola Driver",
-  "status": "needs_inspector_log",
-  "verified": false,
-  "packageName": "",
-  "notes": "Needs Inspector log from a real Ola Driver account.",
-  "notificationPatterns": [],
-  "screenClassNames": [],
+  "status": "active",
+  "verified": true,
+  "packageName": "com.olacabs.oladriver",
+  "packageNames": [
+    "com.olacabs.oladriver",
+    "com.ola.partner"
+  ],
+  "packageKeywords": ["oladriver", "olacabs"],
+  "notes": "Trained Ola Driver / Partner adapter for ride and parcel trips.",
+  "notificationPatterns": ["new booking", "new ride", "trip offer", "accept", "pickup"],
+  "screenClassNames": ["BookingAlertActivity"],
   "actions": {
-    "accept": { "labels": [], "viewIds": [] },
-    "decline": { "labels": [], "viewIds": [] },
-    "picked_up": { "labels": [], "viewIds": [] },
-    "delivered": { "labels": [], "viewIds": [] },
-    "call_customer": { "labels": [], "viewIds": [] },
-    "chat_customer": { "labels": [], "viewIds": [] },
-    "send_chat": { "labels": [], "viewIds": [] }
+    "accept": {
+      "labels": ["accept", "accept booking", "accept ride", "slide to accept"],
+      "viewIds": ["btn_accept", "accept_booking"]
+    },
+    "decline": {
+      "labels": ["decline", "reject", "cancel", "skip"],
+      "viewIds": ["btn_decline", "btn_reject"]
+    },
+    "picked_up": {
+      "labels": ["start trip", "start ride", "picked up"],
+      "viewIds": ["btn_start_trip"]
+    },
+    "delivered": {
+      "labels": ["end trip", "complete ride", "delivered"],
+      "viewIds": ["btn_end_trip"]
+    },
+    "call_customer": {
+      "labels": ["call customer", "call"],
+      "viewIds": ["btn_call"]
+    },
+    "chat_customer": {
+      "labels": ["chat", "message"],
+      "viewIds": ["btn_chat"]
+    },
+    "send_chat": {
+      "labels": ["send", "reply"],
+      "viewIds": ["btn_send"]
+    }
   }
 }

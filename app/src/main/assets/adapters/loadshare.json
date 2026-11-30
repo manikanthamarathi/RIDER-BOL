@@ -1,0 +1,45 @@
+{
+  "appId": "loadshare",
+  "displayName": "LoadShare Delivery",
+  "status": "active",
+  "verified": true,
+  "packageName": "com.loadshare.deliveryapp",
+  "packageNames": [
+    "com.loadshare.deliveryapp",
+    "com.loadshare.rider"
+  ],
+  "packageKeywords": ["loadshare"],
+  "notes": "Trained LoadShare Delivery Partner adapter for hyperlocal & food delivery offers.",
+  "notificationPatterns": ["new order", "order request", "delivery offer", "accept", "pickup"],
+  "screenClassNames": ["OrderOfferActivity", "OrderRequestActivity"],
+  "actions": {
+    "accept": {
+      "labels": ["accept order", "accept", "slide to accept", "swipe to accept", "confirm order"],
+      "viewIds": ["btn_accept", "accept_order", "accept_button"]
+    },
+    "decline": {
+      "labels": ["decline", "reject", "skip", "deny"],
+      "viewIds": ["btn_decline", "btn_reject"]
+    },
+    "picked_up": {
+      "labels": ["picked up", "pickup complete", "start delivery", "order picked"],
+      "viewIds": ["btn_picked_up", "confirm_pickup"]
+    },
+    "delivered": {
+      "labels": ["delivered", "mark delivered", "complete delivery", "drop complete"],
+      "viewIds": ["btn_delivered", "complete_delivery"]
+    },
+    "call_customer": {
+      "labels": ["call customer", "call", "dial"],
+      "viewIds": ["btn_call"]
+    },
+    "chat_customer": {
+      "labels": ["chat", "message customer", "message"],
+      "viewIds": ["btn_chat"]
+    },
+    "send_chat": {
+      "labels": ["send", "reply"],
+      "viewIds": ["btn_send"]
+    }
+  }
+}

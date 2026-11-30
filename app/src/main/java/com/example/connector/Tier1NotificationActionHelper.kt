@@ -78,6 +78,8 @@ object Tier1NotificationActionHelper {
             RiderAppAction.DELIVERED -> listOf("deliver", "complete")
             RiderAppAction.CALL_CUSTOMER -> listOf("call", "dial")
             RiderAppAction.CHAT_CUSTOMER -> listOf("chat", "reply", "message")
+            RiderAppAction.GO_ONLINE -> listOf("go online", "online", "start duty", "start shift")
+            RiderAppAction.GO_OFFLINE -> listOf("go offline", "offline", "stop duty", "end shift")
         }
 
         val candidates: List<CachedNotificationAction> = if (!packageName.isNullOrBlank()) {

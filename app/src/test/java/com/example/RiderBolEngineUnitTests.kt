@@ -2,11 +2,16 @@ package com.example
 
 import com.example.connector.CachedNotificationAction
 import com.example.connector.ConnectorRuntimeBridge
+import com.example.connector.DeliveryScreenIntelligence
+import com.example.connector.DeliveryScreenType
+import com.example.connector.DeliverySubScreen
 import com.example.connector.IndianDeliveryPlatform
 import com.example.connector.IndianOfferParser
 import com.example.connector.LiveNavigationHelper
+import com.example.connector.LiveScreenInspector
 import com.example.connector.RiderAppAction
 import com.example.connector.Tier1NotificationActionHelper
+import com.example.connector.adapters.RawScreenSnapshot
 import com.example.core.FuelType
 import com.example.core.InstalledLauncherApp
 import com.example.core.RiderLanguage
@@ -42,10 +47,14 @@ import com.example.ui.theme.VoiceProcessingYellow
 import com.example.ui.theme.VoicePulsePalette
 import com.example.voice.ContinuousVoiceMode
 import com.example.voice.GeminiFallbackClient
+import com.example.voice.RiderAiService
 import com.example.voice.RiderIntent
 import com.example.voice.RiderIntentRouter
+import com.example.voice.RoadNoiseVoiceMatcher
 import com.example.voice.VoiceEngine
 import com.example.voice.VoiceState
+import com.example.voice.WakeWordMatchResult
+import com.example.voice.WakeWordMatcher
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -556,4 +565,362 @@ class RiderBolEngineUnitTests {
         assertNull(ConnectorRuntimeBridge.activeDeliveryAppLabel.value)
         assertNull(ConnectorRuntimeBridge.activeDeliveryAppPackage.value)
     }
+
+    @Test
+    fun deliveryScreenIntelligence_rejectsBlinkitDashboardAndNumbers_andParsesRealStoreDropOffer() {
+        val profile = RiderProfileEntity(
+            vehicleMode = VehicleMode.BIKE.name,
+            fuelType = FuelType.PETROL.name,
+            mileageKmPerUnit = 45.0,
+            fuelPricePerUnit = 102.0
+        )
+
+        // 1. Blinkit Home / Earnings / Wallet / Cash-in-hand screen must NEVER be treated as an order!
+        val blinkitDashboard = RawScreenSnapshot(
+            packageName = "com.grofers.rider",
+            screenClassName = "HomeDashboardActivity",
+            visibleTexts = listOf(
+                "You are Online",
+                "Searching for orders",
+                "Today's Earnings",
+                "₹845",
+                "Cash in hand ₹1,420",
+                "Wallet Balance ₹310",
+                "Incentive Target ₹250",
+                "12 Completed Orders",
+                "Login Hours 6h 20m"
+            ),
+            clickableLabels = listOf("Go Offline", "My Earnings", "Deposit Cash", "Help")
+        )
+        val dashboardAnalysis = DeliveryScreenIntelligence.analyzeScreen(blinkitDashboard)
+        assertFalse("Blinkit dashboard must not be detected as an offer", dashboardAnalysis.isRealOrderOffer)
+        assertEquals(DeliveryScreenType.NON_OFFER_DASHBOARD, dashboardAnalysis.screenType)
+        assertNull(DeliveryScreenIntelligence.toOrderRecord(dashboardAnalysis, blinkitDashboard.packageName, profile))
+
+        // 2. Blinkit Active Pickup & Active Drop screens must NOT emit duplicate incoming offers
+        val activePickup = RawScreenSnapshot(
+            packageName = "com.grofers.rider",
+            screenClassName = "ActivePickupActivity",
+            visibleTexts = listOf(
+                "Blinkit Dark Store HSR Sector 2",
+                "Order #BK98231",
+                "₹68",
+                "2.4 km",
+                "Verify items",
+                "Reached store"
+            ),
+            clickableLabels = listOf("Reached Store", "Navigate", "Call Store")
+        )
+        val pickupAnalysis = DeliveryScreenIntelligence.analyzeScreen(activePickup)
+        assertFalse(pickupAnalysis.isRealOrderOffer)
+        assertEquals(DeliveryScreenType.ACTIVE_PICKUP, pickupAnalysis.screenType)
+
+        val activeDrop = RawScreenSnapshot(
+            packageName = "com.grofers.rider",
+            screenClassName = "ActiveDropActivity",
+            visibleTexts = listOf(
+                "Drop at Koramangala 4th Block",
+                "Collect cash ₹450",
+                "Ask customer OTP",
+                "Mark delivered"
+            ),
+            clickableLabels = listOf("Slide to Deliver", "Call Customer")
+        )
+        val dropAnalysis = DeliveryScreenIntelligence.analyzeScreen(activeDrop)
+        assertFalse(dropAnalysis.isRealOrderOffer)
+        assertEquals(DeliveryScreenType.ACTIVE_DROP, dropAnalysis.screenType)
+
+        // 3. Real Blinkit multi-line incoming offer with COD noise, Today's earnings noise,
+        //    Dark Store address, Customer Drop area, split km, and Slide to Accept bar
+        val realBlinkitOffer = RawScreenSnapshot(
+            packageName = "com.grofers.rider",
+            screenClassName = "IncomingOrderOfferActivity",
+            visibleTexts = listOf(
+                "New Order",
+                "00:18",
+                "Today's Earnings ₹620",
+                "Estimated Earning ₹78",
+                "COD Cash to collect ₹540",
+                "Order #492817",
+                "Pickup from",
+                "Blinkit Dark Store HSR",
+                "27th Main Road, HSR Layout Sector 1",
+                "0.8 km",
+                "Drop at",
+                "Koramangala 4th Block, Near Sony Signal",
+                "2.4 km",
+                "16 mins",
+                "Slide to Accept"
+            ),
+            clickableLabels = listOf("Slide to Accept", "Decline")
+        )
+        val offerAnalysis = DeliveryScreenIntelligence.analyzeScreen(realBlinkitOffer)
+        assertTrue("Real Blinkit offer should be recognized", offerAnalysis.isRealOrderOffer)
+        assertEquals(DeliveryScreenType.INCOMING_ORDER_OFFER, offerAnalysis.screenType)
+        assertEquals(IndianDeliveryPlatform.BLINKIT, offerAnalysis.platform)
+        assertEquals(78.0, offerAnalysis.orderPayoutInr ?: 0.0, 0.01)
+        assertEquals(3.2, offerAnalysis.totalDistanceKm, 0.05)
+        assertEquals(16, offerAnalysis.estimatedMinutes)
+        assertTrue("Should detect Blinkit store name", offerAnalysis.storeName.contains("Blinkit", ignoreCase = true))
+        assertTrue("Should extract store pickup address", offerAnalysis.storePickupAddress.contains("HSR", ignoreCase = true))
+        assertTrue("Should extract customer drop area", offerAnalysis.customerDropArea.contains("Koramangala", ignoreCase = true))
+        assertTrue("Should detect Slide to Accept", offerAnalysis.isSlideToAccept)
+        assertEquals("Slide to Accept", offerAnalysis.acceptButtonLabel)
+        assertEquals("Decline", offerAnalysis.declineButtonLabel)
+
+        val entity = DeliveryScreenIntelligence.toOrderRecord(offerAnalysis, realBlinkitOffer.packageName, profile)
+        assertNotNull(entity)
+        assertEquals("Blinkit", entity!!.platformName)
+        assertEquals(78.0, entity.grossPayInr, 0.01)
+        assertTrue(entity.pickupArea.contains("HSR", ignoreCase = true))
+        assertTrue(entity.dropArea.contains("Koramangala", ignoreCase = true))
+    }
+
+    @Test
+    fun deliveryScreenIntelligence_parsesZomatoSwiggyZeptoRapidoPorter_andGeminiScreenJson() {
+        // Zomato offer
+        val zomatoSnap = RawScreenSnapshot(
+            packageName = "com.application.zomato.delivery",
+            screenClassName = "OrderOfferDialog",
+            visibleTexts = listOf(
+                "New Order Alert",
+                "Meghana Foods Biryani",
+                "Pickup: Indiranagar 100 Feet Road",
+                "Drop: Domlur Flyover Layout",
+                "Order Pay ₹92",
+                "1.1 km + 3.4 km",
+                "22 mins",
+                "Accept Order"
+            ),
+            clickableLabels = listOf("Accept Order", "Deny")
+        )
+        val zomato = DeliveryScreenIntelligence.analyzeScreen(zomatoSnap)
+        assertTrue(zomato.isRealOrderOffer)
+        assertEquals(IndianDeliveryPlatform.ZOMATO, zomato.platform)
+        assertEquals(92.0, zomato.orderPayoutInr ?: 0.0, 0.01)
+        assertEquals(4.5, zomato.totalDistanceKm, 0.05)
+        assertTrue(zomato.storePickupAddress.contains("Indiranagar", ignoreCase = true))
+        assertTrue(zomato.customerDropArea.contains("Domlur", ignoreCase = true))
+        assertFalse(zomato.isSlideToAccept)
+
+        // Swiggy / Instamart offer
+        val swiggySnap = RawScreenSnapshot(
+            packageName = "in.swiggy.deliveryapp",
+            screenClassName = "NewOrderActivity",
+            visibleTexts = listOf(
+                "Incoming Order",
+                "Instamart Dark Store BTM",
+                "Pickup: BTM 2nd Stage Main Road",
+                "Drop: JP Nagar 5th Phase",
+                "You earn ₹65",
+                "800 m",
+                "2.2 km",
+                "14 mins",
+                "Accept Delivery"
+            ),
+            clickableLabels = listOf("Accept Delivery", "Reject")
+        )
+        val swiggy = DeliveryScreenIntelligence.analyzeScreen(swiggySnap)
+        assertTrue(swiggy.isRealOrderOffer)
+        assertEquals(IndianDeliveryPlatform.SWIGGY, swiggy.platform)
+        assertEquals(65.0, swiggy.orderPayoutInr ?: 0.0, 0.01)
+        assertEquals(3.0, swiggy.totalDistanceKm, 0.05)
+
+        // Zepto offer
+        val zeptoSnap = RawScreenSnapshot(
+            packageName = "com.zeptoconsumerapp.rider",
+            screenClassName = "TaskOfferScreen",
+            visibleTexts = listOf(
+                "New Task",
+                "Zepto Hub Whitefield",
+                "Pickup: ITPL Main Road Whitefield",
+                "Drop: Brookefield Mall Road",
+                "Expected Earning ₹54",
+                "2.6 km",
+                "12 mins",
+                "Swipe to Accept"
+            ),
+            clickableLabels = listOf("Swipe to Accept", "Skip")
+        )
+        val zepto = DeliveryScreenIntelligence.analyzeScreen(zeptoSnap)
+        assertTrue(zepto.isRealOrderOffer)
+        assertEquals(IndianDeliveryPlatform.ZEPTO, zepto.platform)
+        assertTrue(zepto.isSlideToAccept)
+        assertEquals(54.0, zepto.orderPayoutInr ?: 0.0, 0.01)
+
+        // Rapido Captain offer
+        val rapidoSnap = RawScreenSnapshot(
+            packageName = "com.rapido.rider",
+            screenClassName = "RideOfferActivity",
+            visibleTexts = listOf(
+                "New Ride Request",
+                "Pickup: Majestic Bus Stand Gate 2",
+                "Drop: Malleshwaram 8th Cross",
+                "Trip Fare ₹88",
+                "4.8 km",
+                "18 mins",
+                "Accept Ride"
+            ),
+            clickableLabels = listOf("Accept Ride", "Skip")
+        )
+        val rapido = DeliveryScreenIntelligence.analyzeScreen(rapidoSnap)
+        assertTrue(rapido.isRealOrderOffer)
+        assertEquals(IndianDeliveryPlatform.RAPIDO, rapido.platform)
+        assertEquals(88.0, rapido.orderPayoutInr ?: 0.0, 0.01)
+
+        // Porter Partner offer
+        val porterSnap = RawScreenSnapshot(
+            packageName = "com.theporter.android.driverapp",
+            screenClassName = "TripOfferActivity",
+            visibleTexts = listOf(
+                "New Trip Offer",
+                "Pickup: Peenya Industrial Area Phase 2",
+                "Drop: Yeshwanthpur Market",
+                "Trip Fare ₹145",
+                "6.2 km",
+                "25 mins",
+                "Accept Trip"
+            ),
+            clickableLabels = listOf("Accept Trip", "Reject")
+        )
+        val porter = DeliveryScreenIntelligence.analyzeScreen(porterSnap)
+        assertTrue(porter.isRealOrderOffer)
+        assertEquals(IndianDeliveryPlatform.PORTER, porter.platform)
+        assertEquals(145.0, porter.orderPayoutInr ?: 0.0, 0.01)
+        assertEquals(6.2, porter.totalDistanceKm, 0.05)
+    }
+
+    @Test
+    fun liveScreenInspector_identifiesBlinkitOfflineNearbyStoresEarnings_andNewVoiceIntents() {
+        // 1. Blinkit Offline Home screen with Slide to Go Online toggle
+        val blinkitOffline = RawScreenSnapshot(
+            packageName = "com.grofers.rider",
+            screenClassName = "HomeActivity",
+            visibleTexts = listOf(
+                "You are offline",
+                "Go online to start receiving orders",
+                "Slide to Go Online",
+                "Blinkit Dark Store HSR Sector 2 · 0.9 km · High Demand"
+            ),
+            clickableLabels = listOf("Slide to Go Online", "Gigs", "Earnings")
+        )
+        val offlineCtx = LiveScreenInspector.inspect(blinkitOffline, "Blinkit")
+        assertEquals(DeliverySubScreen.HOME_OFFLINE, offlineCtx.subScreen)
+        assertEquals(false, offlineCtx.isOnlineStatus)
+        assertEquals("Slide to Go Online", offlineCtx.goOnlineButtonLabel)
+        assertTrue("Slide toggle should be detected", offlineCtx.isOnlineToggleSlide)
+        assertTrue(offlineCtx.nearbyStores.isNotEmpty())
+        assertEquals(0.9, offlineCtx.nearbyStores.first().distanceKm ?: 0.0, 0.05)
+        assertTrue(offlineCtx.humanScreenSummary.contains("Offline", ignoreCase = true))
+
+        // 2. Blinkit Online Nearby Dark Stores / High-Demand Hotspots screen
+        val blinkitHotspots = RawScreenSnapshot(
+            packageName = "com.grofers.rider",
+            screenClassName = "DemandZonesActivity",
+            visibleTexts = listOf(
+                "You are Online",
+                "Searching for orders",
+                "Nearby Stores",
+                "Blinkit Dark Store Indiranagar 100ft Rd",
+                "1.4 km",
+                "Very High Demand",
+                "Blinkit Hub Koramangala 4th Block",
+                "2.8 km"
+            ),
+            clickableLabels = listOf("Go Offline", "Navigate")
+        )
+        val hotspotCtx = LiveScreenInspector.inspect(blinkitHotspots, "Blinkit")
+        assertEquals(DeliverySubScreen.NEARBY_STORES_HOTSPOTS, hotspotCtx.subScreen)
+        assertEquals(true, hotspotCtx.isOnlineStatus)
+        assertEquals("Go Offline", hotspotCtx.goOfflineButtonLabel)
+        assertTrue("Should extract at least 2 nearby Blinkit dark stores", hotspotCtx.nearbyStores.size >= 2)
+        assertTrue(hotspotCtx.nearbyStores.first().name.contains("Indiranagar", ignoreCase = true))
+        assertEquals(1.4, hotspotCtx.nearbyStores.first().distanceKm ?: 0.0, 0.05)
+        assertEquals("Very High Demand", hotspotCtx.nearbyStores.first().demandBadge)
+
+        // 3. Screen-aware offline reply in GeminiFallbackClient answers screen & store queries offline
+        val screenOfflineReply = GeminiFallbackClient.buildLocalizedOfflineReply(
+            language = RiderLanguage.ENGLISH,
+            activeOrder = null,
+            profile = RiderProfileEntity(assistantName = "Rider Bol"),
+            liveScreen = offlineCtx,
+            utterance = "which screen is this"
+        )
+        assertTrue(screenOfflineReply.contains("Offline", ignoreCase = true))
+
+        val storeOfflineReply = GeminiFallbackClient.buildLocalizedOfflineReply(
+            language = RiderLanguage.ENGLISH,
+            activeOrder = null,
+            profile = RiderProfileEntity(assistantName = "Rider Bol"),
+            liveScreen = hotspotCtx,
+            utterance = "which store is near"
+        )
+        assertTrue(storeOfflineReply.contains("Indiranagar", ignoreCase = true))
+
+        // 4. Multilingual voice intent routing for live screen, nearby stores, and Go Online / Go Offline
+        val router = RiderIntentRouter(emptyMap())
+        assertEquals(RiderIntent.DescribeCurrentScreen, router.parse("which screen is this", RiderLanguage.ENGLISH))
+        assertEquals(RiderIntent.DescribeCurrentScreen, router.parse("ye konsi screen hai", RiderLanguage.HINDI))
+        assertEquals(RiderIntent.FindNearbyStores, router.parse("which store is near me", RiderLanguage.ENGLISH))
+        assertEquals(RiderIntent.FindNearbyStores, router.parse("go to nearest blinkit store", RiderLanguage.ENGLISH))
+        assertEquals(RiderIntent.GoOnline, router.parse("go online", RiderLanguage.ENGLISH))
+        assertEquals(RiderIntent.GoOnline, router.parse("blinkit online karo", RiderLanguage.HINDI))
+        assertEquals(RiderIntent.GoOffline, router.parse("go offline", RiderLanguage.ENGLISH))
+        assertEquals(RiderIntent.GoOffline, router.parse("duty band karo", RiderLanguage.HINDI))
+    }
+
+    @Test
+    fun roadNoiseVoiceMatcher_andFuzzyWakeWordMatcher_handleIndianRoadNoise() {
+        // 1. Fuzzy road-noise wake-word matching catches common street ASR mishearings
+        val misheardWake = WakeWordMatcher.match("radar bol go online", WakeWordMatcher.DEFAULT_WAKE_NAME)
+        assertTrue("Expected fuzzy wake match for 'radar bol go online'", misheardWake is WakeWordMatchResult.WakeWithCommand)
+        assertEquals("go online", (misheardWake as WakeWordMatchResult.WakeWithCommand).strippedCommand)
+
+        val bestFromNBest = WakeWordMatcher.pickBestCandidate(
+            candidates = listOf("random traffic sound", "writer bol which screen is this"),
+            assistantName = WakeWordMatcher.DEFAULT_WAKE_NAME
+        )
+        assertEquals("writer bol which screen is this", bestFromNBest)
+        val parsedNBest = WakeWordMatcher.match(bestFromNBest, WakeWordMatcher.DEFAULT_WAKE_NAME)
+        assertTrue(parsedNBest is WakeWordMatchResult.WakeWithCommand)
+        assertEquals("which screen is this", (parsedNBest as WakeWordMatchResult.WakeWithCommand).strippedCommand)
+
+        // Real-world Google ASR variants in Indian English, Hinglish, Hindi & Kannada scripts
+        assertTrue(WakeWordMatcher.match("rider bolo", WakeWordMatcher.DEFAULT_WAKE_NAME) is WakeWordMatchResult.WakeOnly)
+        assertTrue(WakeWordMatcher.match("ride a ball", WakeWordMatcher.DEFAULT_WAKE_NAME) is WakeWordMatchResult.WakeOnly)
+        assertTrue(WakeWordMatcher.match("rider bo", WakeWordMatcher.DEFAULT_WAKE_NAME) is WakeWordMatchResult.WakeOnly)
+        assertTrue(WakeWordMatcher.match("राइडर बॉल", WakeWordMatcher.DEFAULT_WAKE_NAME) is WakeWordMatchResult.WakeOnly)
+        assertTrue(WakeWordMatcher.match("ರೈಡರ್ ಬಾಲ್", WakeWordMatcher.DEFAULT_WAKE_NAME) is WakeWordMatchResult.WakeOnly)
+
+        val (_, bestMatch) = WakeWordMatcher.matchBestCandidate(
+            candidates = listOf("ride or wall", "rider bol", "rider bol accept order"),
+            assistantName = WakeWordMatcher.DEFAULT_WAKE_NAME
+        )
+        assertTrue("matchBestCandidate should prefer WakeWithCommand over WakeOnly", bestMatch is WakeWordMatchResult.WakeWithCommand)
+        assertEquals("accept order", (bestMatch as WakeWordMatchResult.WakeWithCommand).strippedCommand)
+
+        // 2. RoadNoiseVoiceMatcher strips low-frequency bike engine rumble (<100 Hz) while detecting articulated speech
+        val matcher = RoadNoiseVoiceMatcher(voiceMatchEnabled = true, noiseSuppressionLevel = 2, initialFloorRms = 400.0)
+
+        // Pure 80 Hz engine vibration rumble (high raw amplitude, very low speech-band pre-emphasized energy & low ZCR)
+        val rumbleFrame = ShortArray(640) { i ->
+            (3200.0 * kotlin.math.sin(2.0 * Math.PI * 80.0 * i / 16000.0)).toInt().toShort()
+        }
+        val rumbleMetrics = matcher.analyzeFrame(rumbleFrame, rumbleFrame.size)
+        assertFalse("80 Hz engine rumble must be rejected by voice match filter", rumbleMetrics.isLikelyRiderVoice)
+
+        // Articulated speech-band burst (~1.2 kHz formant carrier with syllable envelope -> speech ZCR & crest >= 1.8)
+        val speechFrame = ShortArray(640) { i ->
+            val env = if (i in 180..360) 1.0 else 0.12
+            val wave = kotlin.math.sin(2.0 * Math.PI * 1250.0 * i / 16000.0) +
+                0.5 * kotlin.math.sin(2.0 * Math.PI * 2400.0 * i / 16000.0)
+            (5200.0 * env * wave).toInt().coerceIn(-32767, 32767).toShort()
+        }
+        val speechMetrics = matcher.analyzeFrame(speechFrame, speechFrame.size)
+        assertTrue(
+            "Articulated speech-band waveform should pass voice match (rms=${speechMetrics.speechBandRms}, zcr=${speechMetrics.zeroCrossingRate}, crest=${speechMetrics.crestFactor})",
+            speechMetrics.isLikelyRiderVoice
+        )
+    }
 }
+

@@ -268,4 +268,99 @@ class DeviceTelemetryProvider(private val context: Context) {
             )
         }
     }
+
+    /**
+     * Resolves a store pickup address or customer drop area text into real latitude/longitude
+     * coordinates for the live route map, preferring Android's built-in [Geocoder] and falling
+     * back to OpenStreetMap Nominatim scoped near the rider's city anchor.
+     */
+    suspend fun geocodeAddress(
+        rawQuery: String,
+        cityHint: String,
+        anchorLat: Double,
+        anchorLon: Double
+    ): com.example.routing.GeoPointData? = withContext(Dispatchers.IO) {
+        val cleaned = rawQuery
+            .replace(Regex("\\([^)]*km[^)]*\\)", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\[REDACTED_[A-Z]+]"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim(' ', ',', '-', '•', '·')
+        if (cleaned.length < 3) return@withContext null
+
+        val lower = cleaned.lowercase()
+        val genericPlaceholders = listOf(
+            "nearby drop", "customer drop", "drop area", "pickup on", "delivery partner",
+            "blinkit store", "zomato store", "swiggy store", "zepto store"
+        )
+        if (genericPlaceholders.any { lower == it || lower.startsWith("pickup on ") || lower == "nearby drop area" }) {
+            return@withContext null
+        }
+
+        val fullQuery = buildString {
+            append(cleaned)
+            if (cityHint.isNotBlank() && !lower.contains(cityHint.lowercase())) {
+                append(", ").append(cityHint)
+            }
+            if (!lower.contains("india")) {
+                append(", India")
+            }
+        }
+
+        // 1. Android Geocoder (fast, on-device Play Services backend)
+        if (Geocoder.isPresent()) {
+            val geocoded = runCatching {
+                val geocoder = Geocoder(context, Locale.getDefault())
+                @Suppress("DEPRECATION")
+                val results = geocoder.getFromLocationName(fullQuery, 3).orEmpty()
+                results.firstOrNull { addr ->
+                    isWithinReasonableRadius(addr.latitude, addr.longitude, anchorLat, anchorLon, maxKm = 75.0)
+                }?.let { addr ->
+                    com.example.routing.GeoPointData(addr.latitude, addr.longitude, cleaned)
+                }
+            }.getOrNull()
+            if (geocoded != null) return@withContext geocoded
+        }
+
+        // 2. Nominatim OpenStreetMap HTTPS fallback (scoped around rider's city viewbox)
+        runCatching {
+            val client = OkHttpClient.Builder()
+                .connectTimeout(7, TimeUnit.SECONDS)
+                .readTimeout(7, TimeUnit.SECONDS)
+                .build()
+            val encoded = java.net.URLEncoder.encode(fullQuery, "UTF-8")
+            val delta = 0.45
+            val viewbox = "${anchorLon - delta},${anchorLat + delta},${anchorLon + delta},${anchorLat - delta}"
+            val url = "https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=in&viewbox=$viewbox&q=$encoded"
+            val req = okhttp3.Request.Builder()
+                .url(url)
+                .header("User-Agent", "RiderBolAndroid/1.0 (https://riderbol.app)")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val body = resp.body?.string().orEmpty()
+                val arr = org.json.JSONArray(body)
+                if (arr.length() == 0) return@runCatching null
+                val first = arr.getJSONObject(0)
+                val lat = first.optString("lat").toDoubleOrNull() ?: return@runCatching null
+                val lon = first.optString("lon").toDoubleOrNull() ?: return@runCatching null
+                if (!isWithinReasonableRadius(lat, lon, anchorLat, anchorLon, maxKm = 85.0)) {
+                    return@runCatching null
+                }
+                com.example.routing.GeoPointData(lat, lon, cleaned)
+            }
+        }.getOrNull()
+    }
+
+    private fun isWithinReasonableRadius(
+        lat1: Double,
+        lon1: Double,
+        lat2: Double,
+        lon2: Double,
+        maxKm: Double
+    ): Boolean {
+        if (lat2 == 0.0 && lon2 == 0.0) return true
+        val results = FloatArray(1)
+        Location.distanceBetween(lat1, lon1, lat2, lon2, results)
+        return (results[0] / 1000.0) <= maxKm
+    }
 }

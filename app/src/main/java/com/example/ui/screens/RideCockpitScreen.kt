@@ -78,6 +78,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -224,7 +225,9 @@ fun RideCockpitScreen(
     onDismissMilestonePrompt: () -> Unit = {},
     onTransferCustomerCall: () -> Unit = {},
     onTellAvailableDeliveries: () -> Unit = {},
-    onToggleAudioRecordForMessage: () -> Unit = {}
+    onToggleAudioRecordForMessage: () -> Unit = {},
+    liveScreenBadge: String? = null,
+    onUpdateVoiceMatch: (Boolean, Int) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     val language = RiderLanguage.fromCode(profile.languageCode)
@@ -235,14 +238,7 @@ fun RideCockpitScreen(
         mutableStateOf(activeOrder?.customerLastMessage.orEmpty())
     }
 
-    // Automatically arm continuous wake-word listening when microphone permission is granted
-    LaunchedEffect(profile.wakeWordEnabled) {
-        if (profile.wakeWordEnabled &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        ) {
-            onEnsureAutoMicStarted()
-        }
-    }
+    var hasAutoPromptedHandsFreeMic by rememberSaveable { mutableStateOf(false) }
 
     var pendingMicAction by remember { mutableStateOf<() -> Unit>({}) }
     val navigationTarget = remember(activeOrder, profile.cityName, profile.vehicleMode) {
@@ -253,6 +249,7 @@ fun RideCockpitScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
+            onEnsureAutoMicStarted()
             pendingMicAction()
         }
     }
@@ -263,6 +260,30 @@ fun RideCockpitScreen(
         val micGranted = grants[Manifest.permission.RECORD_AUDIO] == true ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (micGranted) onToggleForegroundService(true)
+    }
+
+    // Automatically arm always-on "Rider Bol" hands-free Speech-to-Text when mic permission is granted,
+    // or prompt cleanly once on first entry so zero-touch wake-word works without tapping any button.
+    LaunchedEffect(profile.wakeWordEnabled, isVoiceForegroundActive) {
+        if (!profile.wakeWordEnabled) return@LaunchedEffect
+        val hasMic = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasMic) {
+            onEnsureAutoMicStarted()
+        } else if (!hasAutoPromptedHandsFreeMic) {
+            hasAutoPromptedHandsFreeMic = true
+            val needed = buildList {
+                add(Manifest.permission.RECORD_AUDIO)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    add(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+            fgsPermissionsLauncher.launch(needed.toTypedArray())
+        }
     }
 
     fun withMicPermission(action: () -> Unit) {
@@ -878,7 +899,11 @@ fun RideCockpitScreen(
                     onAiSupportMicClick = { requestMicAndListen(VoiceControlMode.AI_SUPPORT) },
                     onStopSpeaking = onStopSpeaking,
                     onToggleForeground = { toggleForegroundHandsFree(it) },
-                    onUpdateAssistantWake = onUpdateAssistantWake
+                    onUpdateAssistantWake = onUpdateAssistantWake,
+                    voiceMatchEnabled = profile.voiceMatchEnabled,
+                    roadNoiseLevel = profile.roadNoiseSuppressionLevel,
+                    liveScreenBadge = liveScreenBadge,
+                    onUpdateVoiceMatch = onUpdateVoiceMatch
                 )
             }
         }

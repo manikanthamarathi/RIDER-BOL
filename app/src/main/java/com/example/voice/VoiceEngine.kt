@@ -5,6 +5,7 @@ import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -101,12 +102,14 @@ class VoiceEngine(context: Context) {
 
     // Accessed strictly on mainHandler (Android SpeechRecognizer contract)
     private var speechRecognizer: SpeechRecognizer? = null
+    private var usingOnDeviceRecognizer = false
     private var recognizerListening = false
     private var activeListenCallback: ((String) -> Unit)? = null
     private var activeListenErrorCallback: ((Int) -> Unit)? = null
     private var activeListenLanguage: RiderLanguage = RiderLanguage.KANNADA
     private var activeListenRetryCount: Int = 0
     private var pendingStartListenRunnable: Runnable? = null
+    private var listenWatchdogRunnable: Runnable? = null
     private var lastRmsEmitMs: Long = 0L
 
     init {
@@ -258,20 +261,49 @@ class VoiceEngine(context: Context) {
      */
     private fun applyLanguageToTtsOnWorker(language: RiderLanguage): Boolean {
         val engine = tts ?: return false
-        val result = runCatching { engine.setLanguage(language.toLocale()) }
+        val targetLocale = language.toLocale()
+        val result = runCatching { engine.setLanguage(targetLocale) }
             .getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
         return if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
             Log.w(TAG, "TTS voice data missing for ${language.bcp47}")
             _missingTtsLanguage.value = language
             runCatching {
                 engine.setLanguage(RiderLanguage.ENGLISH.toLocale())
-                engine.setSpeechRate(1.0f)
+                selectMostNaturalVoice(engine, RiderLanguage.ENGLISH.toLocale())
+                engine.setSpeechRate(0.98f)
+                engine.setPitch(1.0f)
             }
             false
         } else {
             _missingTtsLanguage.value = null
-            runCatching { engine.setSpeechRate(1.04f) }
+            runCatching {
+                selectMostNaturalVoice(engine, targetLocale)
+                // Warm, natural human conversational pacing for road clarity
+                engine.setSpeechRate(0.98f)
+                engine.setPitch(1.0f)
+            }
             true
+        }
+    }
+
+    private fun selectMostNaturalVoice(engine: TextToSpeech, locale: java.util.Locale) {
+        val available = runCatching { engine.voices }.getOrNull().orEmpty()
+        if (available.isEmpty()) return
+        val matching = available.filter { voice ->
+            voice.locale.language.equals(locale.language, ignoreCase = true) &&
+                !voice.features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
+        }
+        val best = matching
+            .sortedWith(
+                compareByDescending<android.speech.tts.Voice> {
+                    it.locale.country.equals(locale.country, ignoreCase = true)
+                }
+                    .thenByDescending { !it.isNetworkConnectionRequired }
+                    .thenByDescending { it.quality }
+            )
+            .firstOrNull()
+        if (best != null) {
+            runCatching { engine.voice = best }
         }
     }
 
@@ -474,7 +506,11 @@ class VoiceEngine(context: Context) {
         _offlineSpeechPackHint.value = null
         _partialTranscript.value = ""
 
-        if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+        val canUseNetworkStt = SpeechRecognizer.isRecognitionAvailable(appContext)
+        val canUseOnDeviceStt = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)
+
+        if (!canUseNetworkStt && !canUseOnDeviceStt) {
             val msg = "Voice recognition is unavailable on this phone. Tap the big action buttons or install Google Speech Services."
             _voiceError.value = msg
             _offlineSpeechPackHint.value = "Tip: Install offline ${language.englishName} pack in Android Settings → System → Languages → Speech."
@@ -489,7 +525,7 @@ class VoiceEngine(context: Context) {
         activeListenLanguage = language
         activeListenRetryCount = retryCount
 
-        // Synchronously yield background FGS AudioRecord/Recognizer so two mic clients never collide
+        // Synchronously yield background FGS Recognizer so two mic clients never collide
         val serviceWasCapturing = VoiceForegroundService.yieldMicImmediately(appContext)
         val wasLocallyListening = recognizerListening
         if (wasLocallyListening) {
@@ -507,22 +543,27 @@ class VoiceEngine(context: Context) {
             pendingStartListenRunnable = null
             if (released.get() || listenSessionId.get() != sessionId) return@Runnable
             try {
-                val recognizer = ensureRecognizerOnMain()
+                val preferOnDevice = !canUseNetworkStt || usingOnDeviceRecognizer
+                val recognizer = ensureRecognizerOnMain(preferOnDevice)
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, language.bcp47)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, language.bcp47)
+                    putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
+                    putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 4)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2400L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1600L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2600L)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 6)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2200L)
                 }
                 recognizerListening = true
                 _voiceState.value = VoiceState.LISTENING
+                armListenWatchdogOnMain(sessionId)
                 recognizer.startListening(intent)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to start SpeechRecognizer", e)
+                cancelListenWatchdogOnMain()
                 recognizerListening = false
                 destroyRecognizerOnMain()
                 VoiceForegroundService.setManualMicGate(appContext, false)
@@ -541,11 +582,54 @@ class VoiceEngine(context: Context) {
         }
     }
 
-    private fun ensureRecognizerOnMain(): SpeechRecognizer {
-        val existing = speechRecognizer
-        if (existing != null) return existing
+    private fun armListenWatchdogOnMain(sessionId: Long) {
+        cancelListenWatchdogOnMain()
+        val watchdog = Runnable {
+            if (!released.get() && recognizerListening && listenSessionId.get() == sessionId) {
+                Log.w(TAG, "Manual SpeechRecognizer watchdog fired — resetting mic cleanly")
+                val partial = _partialTranscript.value.trim()
+                val cb = activeListenCallback
+                val errCb = activeListenErrorCallback
+                activeListenCallback = null
+                activeListenErrorCallback = null
+                destroyRecognizerOnMain()
+                VoiceForegroundService.setManualMicGate(appContext, false)
+                if (_voiceState.value == VoiceState.LISTENING) {
+                    _voiceState.value = VoiceState.IDLE
+                }
+                if (partial.isNotBlank()) {
+                    cb?.invoke(partial)
+                } else {
+                    errCb?.invoke(SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                }
+            }
+        }
+        listenWatchdogRunnable = watchdog
+        mainHandler.postDelayed(watchdog, 15_000L)
+    }
 
-        return SpeechRecognizer.createSpeechRecognizer(appContext).apply {
+    private fun cancelListenWatchdogOnMain() {
+        listenWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        listenWatchdogRunnable = null
+    }
+
+    private fun ensureRecognizerOnMain(preferOnDevice: Boolean = usingOnDeviceRecognizer): SpeechRecognizer {
+        val existing = speechRecognizer
+        if (existing != null && usingOnDeviceRecognizer == preferOnDevice) return existing
+        if (existing != null) destroyRecognizerOnMain()
+
+        val created = if (preferOnDevice &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)
+        ) {
+            usingOnDeviceRecognizer = true
+            SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext)
+        } else {
+            usingOnDeviceRecognizer = false
+            SpeechRecognizer.createSpeechRecognizer(appContext)
+        }
+
+        return created.apply {
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
                     if (released.get()) return
@@ -576,6 +660,7 @@ class VoiceEngine(context: Context) {
 
                 override fun onError(error: Int) {
                     val currentSession = listenSessionId.get()
+                    cancelListenWatchdogOnMain()
                     recognizerListening = false
                     _rmsDb.value = 0f
 
@@ -583,21 +668,34 @@ class VoiceEngine(context: Context) {
                         error == SpeechRecognizer.ERROR_CLIENT ||
                         error == SpeechRecognizer.ERROR_AUDIO
 
-                    if (isTransientBinderError) {
+                    val isNetworkError = error == SpeechRecognizer.ERROR_NETWORK ||
+                        error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
+
+                    if (isTransientBinderError || isNetworkError) {
                         destroyRecognizerOnMain()
                     }
 
-                    // Automatic silent one-shot recovery when Android SpeechRecognizer was momentarily busy
+                    // Automatic silent recovery:
+                    // 1) Network error on Android 13+ -> fail over to on-device SpeechRecognizer
+                    // 2) Transient binder busy/audio error -> recreate & retry once cleanly
                     val savedResultCb = activeListenCallback
                     val savedErrorCb = activeListenErrorCallback
                     val savedLang = activeListenLanguage
-                    if (isTransientBinderError &&
+                    val canFailoverOnDevice = isNetworkError &&
+                        !usingOnDeviceRecognizer &&
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)
+
+                    if ((isTransientBinderError || canFailoverOnDevice) &&
                         activeListenRetryCount < 1 &&
                         savedResultCb != null &&
                         !released.get() &&
                         listenSessionId.get() == currentSession
                     ) {
-                        Log.w(TAG, "SpeechRecognizer transient error=$error — auto-retrying cleanly")
+                        if (canFailoverOnDevice) {
+                            usingOnDeviceRecognizer = true
+                        }
+                        Log.w(TAG, "SpeechRecognizer error=$error — auto-retrying (onDevice=$usingOnDeviceRecognizer)")
                         mainHandler.postDelayed({
                             if (!released.get() && listenSessionId.get() == currentSession) {
                                 startListeningOnMain(
@@ -607,7 +705,7 @@ class VoiceEngine(context: Context) {
                                     retryCount = 1
                                 )
                             }
-                        }, 260L)
+                        }, 240L)
                         return
                     }
 
@@ -624,7 +722,7 @@ class VoiceEngine(context: Context) {
                         SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
                             "Network needed for speech recognition." to true
                         SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
-                            "Didn't catch that. Tap mic or say wake name." to false
+                            "Didn't catch that. Tap mic or say Rider Bol." to false
                         else ->
                             "Voice listener paused (code $error). Tap mic to retry." to false
                     }
@@ -642,6 +740,7 @@ class VoiceEngine(context: Context) {
 
                 override fun onResults(results: Bundle?) {
                     val currentSession = listenSessionId.get()
+                    cancelListenWatchdogOnMain()
                     recognizerListening = false
                     _rmsDb.value = 0f
                     if (_voiceState.value == VoiceState.LISTENING) {
@@ -649,8 +748,8 @@ class VoiceEngine(context: Context) {
                     }
                     VoiceForegroundService.setManualMicGate(appContext, false)
 
-                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val spoken = matches?.firstOrNull().orEmpty().trim()
+                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                    val spoken = WakeWordMatcher.pickBestCandidate(matches, WakeWordMatcher.DEFAULT_WAKE_NAME)
                     _partialTranscript.value = spoken
                     if (listenSessionId.get() == currentSession) {
                         val cb = activeListenCallback
@@ -683,6 +782,7 @@ class VoiceEngine(context: Context) {
     }
 
     private fun destroyRecognizerOnMain() {
+        cancelListenWatchdogOnMain()
         recognizerListening = false
         runCatching {
             speechRecognizer?.cancel()
@@ -696,6 +796,7 @@ class VoiceEngine(context: Context) {
         mainHandler.post {
             pendingStartListenRunnable?.let { mainHandler.removeCallbacks(it) }
             pendingStartListenRunnable = null
+            cancelListenWatchdogOnMain()
             activeListenCallback = null
             activeListenErrorCallback = null
             if (recognizerListening) {

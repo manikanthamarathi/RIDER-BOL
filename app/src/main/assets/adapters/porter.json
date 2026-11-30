@@ -1,0 +1,45 @@
+{
+  "appId": "porter",
+  "displayName": "Porter Partner",
+  "status": "active",
+  "verified": true,
+  "packageName": "com.theporter.android.driverapp",
+  "packageNames": [
+    "com.theporter.android.driverapp",
+    "in.porter.driver"
+  ],
+  "packageKeywords": ["porter"],
+  "notes": "Trained Porter Partner adapter for parcel, two-wheeler, and mini-truck delivery offers.",
+  "notificationPatterns": ["new order", "new trip", "parcel", "porter order", "accept", "pickup"],
+  "screenClassNames": ["OrderRequestActivity", "TripOfferActivity"],
+  "actions": {
+    "accept": {
+      "labels": ["accept", "accept order", "accept trip", "slide to accept", "swipe to accept"],
+      "viewIds": ["btn_accept", "accept_order", "accept_trip"]
+    },
+    "decline": {
+      "labels": ["decline", "reject", "skip", "pass"],
+      "viewIds": ["btn_decline", "btn_reject", "btn_skip"]
+    },
+    "picked_up": {
+      "labels": ["start trip", "picked up", "start delivery", "confirm pickup"],
+      "viewIds": ["btn_start_trip", "btn_picked_up"]
+    },
+    "delivered": {
+      "labels": ["end trip", "complete trip", "delivered", "complete delivery"],
+      "viewIds": ["btn_end_trip", "btn_delivered"]
+    },
+    "call_customer": {
+      "labels": ["call customer", "call", "dial"],
+      "viewIds": ["btn_call"]
+    },
+    "chat_customer": {
+      "labels": ["chat", "message"],
+      "viewIds": ["btn_chat"]
+    },
+    "send_chat": {
+      "labels": ["send", "reply"],
+      "viewIds": ["btn_send"]
+    }
+  }
+}

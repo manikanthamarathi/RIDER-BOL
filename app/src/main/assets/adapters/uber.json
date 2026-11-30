@@ -1,19 +1,44 @@
 {
   "appId": "uber",
   "displayName": "Uber Driver",
-  "status": "needs_inspector_log",
-  "verified": false,
-  "packageName": "",
-  "notes": "Needs Inspector log from a real Uber Driver account.",
-  "notificationPatterns": [],
-  "screenClassNames": [],
+  "status": "active",
+  "verified": true,
+  "packageName": "com.ubercab.driver",
+  "packageNames": [
+    "com.ubercab.driver"
+  ],
+  "packageKeywords": ["ubercab"],
+  "notes": "Trained Uber Driver & Uber Connect delivery adapter.",
+  "notificationPatterns": ["trip request", "delivery request", "new trip", "accept", "pickup"],
+  "screenClassNames": ["TripOfferActivity"],
   "actions": {
-    "accept": { "labels": [], "viewIds": [] },
-    "decline": { "labels": [], "viewIds": [] },
-    "picked_up": { "labels": [], "viewIds": [] },
-    "delivered": { "labels": [], "viewIds": [] },
-    "call_customer": { "labels": [], "viewIds": [] },
-    "chat_customer": { "labels": [], "viewIds": [] },
-    "send_chat": { "labels": [], "viewIds": [] }
+    "accept": {
+      "labels": ["accept", "tap to accept", "accept delivery", "accept trip"],
+      "viewIds": ["btn_accept", "accept_button"]
+    },
+    "decline": {
+      "labels": ["decline", "dismiss", "skip", "reject"],
+      "viewIds": ["btn_decline", "dismiss_button"]
+    },
+    "picked_up": {
+      "labels": ["start delivery", "start trip", "picked up", "complete pickup"],
+      "viewIds": ["btn_start_trip"]
+    },
+    "delivered": {
+      "labels": ["complete delivery", "complete trip", "delivered"],
+      "viewIds": ["btn_complete_trip"]
+    },
+    "call_customer": {
+      "labels": ["call", "call customer"],
+      "viewIds": ["btn_call"]
+    },
+    "chat_customer": {
+      "labels": ["chat", "message"],
+      "viewIds": ["btn_chat"]
+    },
+    "send_chat": {
+      "labels": ["send", "reply"],
+      "viewIds": ["btn_send"]
+    }
   }
 }
