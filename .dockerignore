@@ -1,0 +1,15 @@
+.git
+.gradle
+.kotlin
+.idea
+.build-outputs
+build
+app/build
+*.apk
+*.aab
+*.iml
+.env
+debug.keystore
+debug.keystore.base64
+*.log
+.DS_Store

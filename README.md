@@ -1,84 +1,62 @@
-# Rider Bol — Hands-Free Multilingual Voice Co-Pilot (Android)
+# Rider Bol — Hands-Free Multilingual Delivery Co-Pilot
 
-**Rider Bol** is a native Android (**Kotlin + Jetpack Compose, Material 3, `minSdk = 26`**) hands-free voice co-pilot designed for Indian delivery riders (Zomato, Swiggy, Zepto, Swish, Rapido) and cab/auto drivers (Ola, Uber). Riders speak in their own language to hear order briefs, net pay after fuel, competition scores, and pre-ride plans, confirm order actions by voice, and message customers without touching the screen while riding.
-
----
-
-## What Is Real Today
-
-- **Multilingual Voice Engine (`SpeechRecognizer` + `TextToSpeech`)**: Supports **12 Indian languages** (priority Kannada, Tamil, Telugu, Malayalam, Hindi; plus English, Marathi, Bengali, Gujarati, Punjabi, Odia, Assamese) plus **Hinglish**.
-  - Spoken greeting previews automatically skip gracefully if a language's TTS voice pack is not installed and link straight to Android's TTS voice installer.
-  - Spoken plain-language recovery messages for `"no speech"` and `"network needed"` errors, plus an offline speech pack installation hint.
-- **Bike-Safe Hands-Free Controls**:
-  - Dedicated microphone **Foreground Service** (`VoiceForegroundService`, `foregroundServiceType="microphone"`) with an ongoing notification and Stop button so voice sessions stay resilient with the screen off.
-  - Start listening by tapping the audio-reactive orb, pressing a **headset/media button**, or pressing a **volume key** (`MainActivity.dispatchKeyEvent`).
-  - Mandatory **voice confirmation** (`"Say yes or no"`) before executing **Accept**, **Decline**, **Delivered**, or sending a translated customer chat message.
-  - **Auto-Accept** is **OFF by default**; when turned on and an order matches the rider's minimum net pay & max distance rules, Rider Bol announces the accept and opens a **10-second "Undo by voice"** countdown.
-- **Editable JSON Intent Phrase Banks (`app/src/main/assets/intents/*.json`)**: One JSON file per language (12 languages + `hinglish.json`) so native speakers can review and refine voice commands without modifying Kotlin code.
-- **Deterministic Offline Competition Scorer (`CompetitionScorer`)**: Computes an objective 0–100 score and verdict (`Accept Fast`, `Borderline`, `Skip & Wait`) offline from net pay/km, pickup distance, ETA, traffic, and competing riders. Gemini is called only afterwards for a natural spoken explanation, with an immediate offline fallback summary.
-- **Firebase AI Logic (Gemini)**: Powers spoken order briefs, open-ended order Q&A, competition explanations, two-way rider↔customer chat translation, and end-of-day summaries via Firebase AI Logic + App Check (no client-side API key committed). Every AI call provides a clean offline fallback if the rider has no network.
-- **On-Device Room Database**: Stores rider profile, vehicle/fuel rules, monitored & custom apps, order history, and sanitized Inspector logs locally on the phone. Customer names, phone numbers, OTPs, street/flat addresses, and pincodes are masked automatically and never persisted or uploaded.
-- **Pre-Ride Readiness & Live Telemetry**: Real Android battery level/temperature/charging status, coarse-location city fuel-rate matching (with manual override and `"Approximate price, as of Nov 2026"` labels), live weather via Open-Meteo with heat/rain alerts, and remaining fuel range from tank capacity and mileage.
-- **Rule-Driven Connector & Inspector**: Live `NotificationListenerService` and `AccessibilityService` gated behind an explicit plain-language consent dialog (including platform automation terms disclosure). Includes an installed-apps picker (Play-compliant `<queries>` — no `QUERY_ALL_PACKAGES`), manual package entry, PII-masked Share Log, and **Export Adapter Rules Draft (JSON)**.
+**Rider Bol** is a hands-free multilingual voice co-pilot for Indian delivery riders (Blinkit, Zomato, Swiggy, Zepto, Rapido, Ola, Uber). It includes both:
+1. **One-Command Docker Interactive Prototype (`http://localhost:3000`)** — launches immediately with **zero `.env` file and zero secret keys**, sharing the exact multilingual intent phrase banks (`app/src/main/assets/intents/*.json`) and delivery adapters (`app/src/main/assets/adapters/*.json`) from the Android app.
+2. **Native Android Application (Kotlin + Jetpack Compose + Room v4 + Accessibility/Notification Services + Firebase AI Logic)** in `/app`.
 
 ---
 
-## What Is Test / Demo Mode
+## Quick Start (One Command — No API Keys Required)
 
-- **Test Order (`TestAdapter`)**: Loads clearly labelled sample orders with a persistent **`TEST MODE`** banner on the Ride tab so riders and reviewers can test voice commands, net-pay calculations, competition scoring, confirmations, auto-accept undo, and Gemini Q&A without needing an active delivery partner account.
-- **Demo OTP Login**: The onboarding auth screen validates rider name and a 10-digit Indian mobile number, followed by a clearly labelled **Demo OTP** step that accepts any 6 digits. Rider Bol does **not** request `RECEIVE_SMS`. Production SMS/phone auth is a documented later step.
+```bash
+docker compose up --build
+```
 
----
+Then open **`http://localhost:3000`** in your browser.
 
-## What Needs Real Rider-Account Logs
-
-Platform adapters live in `app/src/main/java/com/example/connector/adapters/` (one file per app) and are driven by JSON rule files in `app/src/main/assets/adapters/`:
-
-- `zomato.json`, `swiggy.json`, `zepto.json`, `swish.json`, `rapido.json`, `ola.json`, `uber.json` are honestly marked `"status": "needs_inspector_log"` with `"verified": false` and empty package/view IDs.
-- No package names, view IDs, or screen strings have been guessed. Attempting to press a button on an unverified platform clearly reports `"not connected yet — needs Inspector log"`.
-- **How to connect a real app**:
-  1. Open the **Connector** tab, review and accept the disclosure, and enable Notification Access / Accessibility if desired.
-  2. Pick the installed partner app from **Pick from Installed Apps** (or enter its package name) and toggle **Record Inspector Logs**.
-  3. Receive a real offer screen on your own partner account, then tap **Export Adapter Rules Draft (JSON)** (auto-sanitized of phones, OTPs, names, and addresses) to populate that platform's adapter rule JSON.
-  4. *Platform policy note*: Always check each platform's partner terms; official partner APIs are recommended for production scale.
+- **No `.env` file needed:** The app starts and displays its full interactive Rider Bol cockpit without any secret keys or `.env` file.
+- **Optional environment variables:** See `.env.example` for placeholder values (`PORT`, optional `GEMINI_API_KEY`, optional `MAPS_API_KEY`). When `GEMINI_API_KEY` is not set, Rider Bol clearly displays an offline status notice and runs its complete deterministic voice, wake-word, live screen inspector, net-pay competition scorer, translator, and PII-masked shift ledger offline.
+- **Health check:** `GET http://localhost:3000/health`
 
 ---
 
-## Permissions Summary
+## Key Features Working Today
 
-| Permission / Service | Why It Is Needed |
+- **Hands-Free "Rider Bol" Wake-Word & Speech-to-Text**:
+  - **Android:** Zero-clip direct continuous `SpeechRecognizer` foreground service (`VoiceForegroundService.kt`) with instant partial-result wake commit, Android 13+ on-device speech failover, recognizer watchdog, partial WakeLock, and phonetic/Levenshtein Indian-accent tolerance (`WakeWordMatcher.kt`).
+  - **Docker Web Prototype:** Live browser Web Speech API microphone + spoken TTS replies, optional `"Rider Bol"` wake-word gate, one-tap voice demo chips, and typed command bar fallback.
+- **12 Indian Languages + Hinglish (`app/src/main/assets/intents/*.json`)**: Kannada, Hindi, Tamil, Telugu, Malayalam, Marathi, Bengali, Gujarati, Punjabi, Odia, Assamese, English (India), and Hinglish.
+- **Blinkit & Multi-App Live Screen Inspector (`LiveScreenInspector.kt`)**: Detects offline/online status, nearby dark stores with distance & surge badges, incoming offers, pickup, and drop screens — answering *"Which screen is this?"*, *"Which store is near?"*, *"Tell me about the order"*, and executing *"Go online"* / *"Go offline"* / *"Accept"* / *"Decline"*.
+- **Deterministic Offline Net-Pay & Competition Scorer (`CompetitionScorer.kt`)**: Computes fuel cost (Petrol/CNG/EV), real net profit, ₹/km, hourly earnings pace, and a 0–100 score (`Accept Fast`, `Borderline`, `Skip & Wait`) with zero API calls.
+- **Offline Room v4 Delivery Database & Automatic PII Masking (`RiderDatabase.kt`, `RiderEntities.kt`)**: Normalized tables for `delivery_order_details`, masked `delivery_customer_info`, and `delivery_status_history`. Phone numbers, OTPs, flat numbers, and pincodes are scrubbed automatically.
+- **Bike-Safe Mandatory Confirmation**: Voice confirmation (`"Say YES or NO"`) before executing Accept, Decline, or Delivered.
+
+---
+
+## Hackathon Submission Docs
+
+- **Pitch Deck (Text-First, ready for PDF export):** [`PITCH_DECK.md`](./PITCH_DECK.md)
+- **Under-3-Minute Demo Video Script:** [`DEMO_SCRIPT.md`](./DEMO_SCRIPT.md)
+- **Environment Variable Placeholders:** [`.env.example`](./.env.example)
+
+---
+
+## Native Android Build & Unit Tests
+
+```bash
+gradle assembleDebug
+gradle :app:testDebugUnitTest --tests com.example.RiderBolEngineUnitTests
+```
+
+---
+
+## Permissions Summary (Android)
+
+| Permission / Service | Purpose |
 | --- | --- |
-| `RECORD_AUDIO` | Hands-free voice commands via Android `SpeechRecognizer` |
-| `FOREGROUND_SERVICE` + `FOREGROUND_SERVICE_MICROPHONE` | Keeps hands-free voice session reliable with a visible notification when the screen turns off |
-| `POST_NOTIFICATIONS` | Displays the ongoing hands-free service notification on Android 13+ |
-| `ACCESS_COARSE_LOCATION` | Optional one-tap city detection for approximate fuel prices & weather |
-| `INTERNET` + `ACCESS_NETWORK_STATE` | Firebase AI Logic (Gemini) and Open-Meteo weather |
-| `VIBRATE` | Haptic confirmation on every voice action and SOS alert |
-| `NotificationListenerService` & `AccessibilityService` | Optional Connector/Inspector features; off by default and gated behind explicit user consent |
-
-Not requested: `RECEIVE_SMS`, `READ_CONTACTS`, `CALL_PHONE`, `QUERY_ALL_PACKAGES`, or broad storage permissions. SOS uses `ACTION_DIAL` and `ACTION_SENDTO` so the rider stays in control.
-
----
-
-## Build & Test
-
-1. Open the project in Android Studio (AGP / Kotlin / JDK 17+) or build from the command line:
-   ```bash
-   ./gradlew assembleDebug
-   ./gradlew :app:testDebugUnitTest
-   ```
-   *(No API keys or secrets are committed in this repository. Runtime Gemini calls use Firebase AI Logic configured via `app/google-services.json` + App Check.)*
-2. Unit tests in `app/src/test/java/com/example/RiderBolUnitTests.kt` cover:
-   - Fuel cost and net pay calculations across Petrol, CNG, and Electric
-   - Remaining range calculation from tank capacity, fuel %, and mileage
-   - Vehicle-vs-fuel rules and per-fuel valid bounds
-   - Intent routing across all 12 Indian language JSON files + `hinglish.json`
-   - PII masking (phones, OTPs, names, addresses, pincodes) & unverified adapter status
-   - Deterministic offline competition scoring (`Accept Fast`, `Borderline`, `Skip & Wait`)
-
----
-
-## AI Tools Disclosure
-
-- **Development**: AI-assisted software engineering tools were used to help generate and refine the Android Kotlin/Compose codebase, JSON intent phrase templates, and unit tests.
-- **Runtime AI**: Rider Bol uses **Firebase AI Logic (Gemini)** at runtime for spoken order briefs, rider Q&A, competition explanations, two-way rider/customer chat translation, and end-of-day earnings summaries, with deterministic offline logic and template fallbacks when offline.
+| `RECORD_AUDIO` | Hands-free Speech-to-Text via Android `SpeechRecognizer` |
+| `FOREGROUND_SERVICE` + `FOREGROUND_SERVICE_MICROPHONE` + `WAKE_LOCK` | Keeps hands-free voice listening reliable over delivery apps |
+| `POST_NOTIFICATIONS` | Persistent hands-free status & Stop button on Android 13+ |
+| `ACCESS_COARSE_LOCATION` | Optional city detection for fuel rate & weather |
+| `INTERNET` + `ACCESS_NETWORK_STATE` | Optional Firebase AI Logic (Gemini) & Open-Meteo weather |
+| `NotificationListenerService` & `AccessibilityService` | Opt-in live delivery screen scanning & hands-free actions |

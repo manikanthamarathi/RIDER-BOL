@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Rider Bol — Hands-Free Multilingual Delivery Co-Pilot</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top HUD Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-badge" aria-hidden="true">RB</div>
+        <div>
+          <h1>Rider Bol</h1>
+          <p class="subtitle">Hands-Free Multilingual Delivery Co-Pilot · Android + Docker Live Prototype</p>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <div id="ai-status-pill" class="status-pill status-offline">
+          <span class="dot"></span>
+          <span id="ai-status-text">Checking engine...</span>
+        </div>
+
+        <label class="select-wrap" aria-label="Rider Language">
+          <span>Language</span>
+          <select id="language-select"></select>
+        </label>
+
+        <label class="select-wrap" aria-label="Vehicle Fuel">
+          <span>Fuel</span>
+          <select id="fuel-select">
+            <option value="petrol">Petrol Bike (₹103/L · 45 km/L)</option>
+            <option value="ev">Electric Scooter (₹9/kWh · 75 km/kWh)</option>
+            <option value="cng">CNG Auto (₹86/kg · 32 km/kg)</option>
+          </select>
+        </label>
+      </div>
+    </header>
+
+    <!-- Key Notice Banner (honest no-key startup status) -->
+    <section id="key-notice-bar" class="notice-bar" role="status">
+      <span class="notice-tag">NO SECRET KEYS REQUIRED</span>
+      <span id="key-notice-message">Loading Rider Bol offline engine...</span>
+    </section>
+
+    <!-- Main 3-Column Cockpit Grid -->
+    <main class="cockpit-grid">
+      <!-- Column 1: Hands-Free Voice Co-Pilot -->
+      <section class="panel voice-panel">
+        <div class="panel-header">
+          <div>
+            <h2>Hands-Free Voice Co-Pilot</h2>
+            <p class="muted">Say <strong>"Rider Bol"</strong> + command, tap the mic, or test any voice phrase below</p>
+          </div>
+          <label class="toggle-chip">
+            <input type="checkbox" id="wake-mode-toggle" />
+            <span>Wake-Word Gate ("Rider Bol")</span>
+          </label>
+        </div>
+
+        <div class="orb-stage">
+          <button id="mic-orb-btn" class="voice-orb" type="button" aria-label="Start or stop hands-free microphone">
+            <span class="orb-ring ring-1"></span>
+            <span class="orb-ring ring-2"></span>
+            <span class="orb-core">
+              <svg viewBox="0 0 24 24" width="32" height="32" fill="currentColor" aria-hidden="true">
+                <path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/>
+              </svg>
+            </span>
+          </button>
+          <div class="orb-status">
+            <div id="mic-state-label" class="state-title">Ready — Tap Mic or Say "Rider Bol"</div>
+            <div id="live-transcript" class="transcript-line">No speech captured yet. Works with Chrome/Edge mic or quick phrases below.</div>
+          </div>
+          <label class="toggle-chip small">
+            <input type="checkbox" id="tts-toggle" checked />
+            <span>Speak Replies Aloud (TTS)</span>
+          </label>
+        </div>
+
+        <!-- Pending Safety Confirmation Banner -->
+        <div id="confirmation-box" class="confirm-box hidden" role="alert">
+          <div class="confirm-title">Mandatory Bike-Safe Confirmation</div>
+          <p id="confirmation-prompt"></p>
+          <div class="confirm-actions">
+            <button id="confirm-yes-btn" class="btn btn-green" type="button">Say / Tap YES — Confirm</button>
+            <button id="confirm-no-btn" class="btn btn-outline" type="button">Say / Tap NO — Cancel</button>
+          </div>
+        </div>
+
+        <!-- Spoken / Typed Command Bar -->
+        <form id="command-form" class="command-form">
+          <input
+            id="command-input"
+            type="text"
+            placeholder='Try: "Rider Bol which store is near?" or "Accept"'
+            autocomplete="off"
+          />
+          <button class="btn btn-yellow" type="submit">Send</button>
+        </form>
+
+        <!-- Quick Voice Command Chips -->
+        <div class="chip-section">
+          <div class="section-label">One-Tap Hands-Free Voice Demos</div>
+          <div class="chip-grid" id="quick-chips">
+            <button type="button" class="chip" data-cmd="Rider Bol">"Rider Bol" (Wake)</button>
+            <button type="button" class="chip" data-cmd="Rider Bol which screen is this">Which screen is this?</button>
+            <button type="button" class="chip" data-cmd="Rider Bol which store is near">Which store is near?</button>
+            <button type="button" class="chip" data-cmd="Rider Bol go online">Go Online</button>
+            <button type="button" class="chip" data-cmd="Rider Bol tell me about the order">Tell me about order</button>
+            <button type="button" class="chip" data-cmd="Accept">Accept Order</button>
+            <button type="button" class="chip" data-cmd="Picked up">Picked Up</button>
+            <button type="button" class="chip" data-cmd="Delivered">Delivered</button>
+            <button type="button" class="chip" data-cmd="Rider Bol today earnings">Today's Earnings</button>
+            <button type="button" class="chip" data-cmd="Rider Bol go offline">Go Offline</button>
+          </div>
+        </div>
+
+        <!-- Copilot Conversation Feed -->
+        <div class="chat-feed-wrap">
+          <div class="section-label">Live Co-Pilot Transcript</div>
+          <div id="chat-feed" class="chat-feed"></div>
+        </div>
+      </section>
+
+      <!-- Column 2: Live Delivery Partner Screen Inspector + Net-Pay Scorer -->
+      <section class="panel partner-panel">
+        <div class="panel-header">
+          <div>
+            <h2>Live Delivery Screen Inspector</h2>
+            <p class="muted">Simulates Blinkit &amp; Zomato screens scanned by Rider Bol's Accessibility Engine</p>
+          </div>
+          <span id="online-badge" class="badge badge-green">ONLINE</span>
+        </div>
+
+        <!-- Screen Switcher Tabs -->
+        <div class="screen-tabs" id="screen-tabs">
+          <button type="button" class="tab-btn" data-screen="blinkit_offline">Blinkit Offline</button>
+          <button type="button" class="tab-btn" data-screen="blinkit_stores">Nearby Stores</button>
+          <button type="button" class="tab-btn active" data-screen="blinkit_offer">Blinkit Offer</button>
+          <button type="button" class="tab-btn" data-screen="zomato_offer">Zomato Offer</button>
+          <button type="button" class="tab-btn" data-screen="blinkit_pickup">At Pickup</button>
+        </div>
+
+        <!-- Phone Screen Mockup -->
+        <div class="phone-card" id="phone-screen-view"></div>
+
+        <!-- Deterministic Offline Profit & Competition Score Card -->
+        <div class="score-card" id="score-card">
+          <div class="score-head">
+            <div>
+              <div class="section-label">Deterministic Offline Competition Scorer</div>
+              <div id="score-verdict" class="score-verdict">—</div>
+            </div>
+            <div class="score-dial">
+              <span id="score-number">--</span>
+              <small>/100</small>
+            </div>
+          </div>
+          <div class="metrics-row" id="score-metrics"></div>
+          <p id="score-explanation" class="muted"></p>
+        </div>
+
+        <!-- Two-Way Customer Chat Translator -->
+        <div class="translator-card">
+          <div class="section-label">Two-Way Customer Message Translator (Offline Ready)</div>
+          <div class="translator-controls">
+            <select id="phrase-select">
+              <option value="at_gate">I am at your gate</option>
+              <option value="two_mins">Reaching in 2 minutes</option>
+              <option value="cant_find">Please share landmark</option>
+              <option value="traffic">Slight traffic delay</option>
+            </select>
+            <select id="customer-lang-select">
+              <option value="en">Customer: English</option>
+              <option value="hi">Customer: Hindi</option>
+              <option value="kn">Customer: Kannada</option>
+              <option value="ta">Customer: Tamil</option>
+              <option value="te">Customer: Telugu</option>
+              <option value="ml">Customer: Malayalam</option>
+            </select>
+            <button id="translate-btn" class="btn btn-yellow" type="button">Translate &amp; Speak</button>
+          </div>
+          <div id="translated-output" class="translated-output">Select a rider update to translate aloud for the customer.</div>
+        </div>
+      </section>
+
+      <!-- Column 3: Offline Order Ledger (Room v4 Mirror) + Loaded Android Assets -->
+      <section class="panel ledger-panel">
+        <div class="panel-header">
+          <div>
+            <h2>Offline Shift Ledger &amp; Privacy Guard</h2>
+            <p class="muted">Mirrors Android Room v4 schema (`order_details`, masked `customer_info`, `status_history`)</p>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-box">
+            <span class="kpi-label">Completed Today</span>
+            <strong id="kpi-completed">4</strong>
+          </div>
+          <div class="kpi-box">
+            <span class="kpi-label">Net Profit (After Fuel)</span>
+            <strong id="kpi-net">₹312</strong>
+          </div>
+          <div class="kpi-box">
+            <span class="kpi-label">PII Scrubbing</span>
+            <strong class="green-text">100% Masked</strong>
+          </div>
+        </div>
+
+        <div class="section-label">Recent Offline Order History</div>
+        <div id="ledger-list" class="ledger-list"></div>
+
+        <div class="section-label" style="margin-top: 16px;">Shared Native Android Assets Loaded</div>
+        <div class="asset-summary" id="asset-summary"></div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
